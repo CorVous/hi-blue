@@ -1,13 +1,66 @@
 import { entityHandle } from "./available-tools.js";
 import type { AiId, ConversationEntry, WorldEntity } from "./types.js";
 
-function substituteActor(raw: string, actorLabel: string): string {
+export function substituteActor(raw: string, actorLabel: string): string {
 	return raw.replace(/\{actor\}/g, actorLabel);
 }
 
-function itemName(entities: WorldEntity[], itemId: string): string {
-	const entity = entities.find((e) => e.id === itemId);
-	return entity ? entityHandle(entities, entity) : itemId;
+function correspondentLabel(id: AiId | "blue" | "sysadmin"): string {
+	if (id === "blue") return "blue";
+	if (id === "sysadmin") return "the Sysadmin";
+	return `*${id}`;
+}
+
+function describeWitnessedEvent(
+	event: Extract<ConversationEntry, { kind: "witnessed-event" }>,
+	entities: WorldEntity[],
+): string {
+	const actor = `*${event.actor}`;
+	const itemName = (): string => {
+		if (!event.item) return "item";
+		const entity = entities.find((e) => e.id === event.item);
+		return entity ? entityHandle(entities, entity) : event.item;
+	};
+	switch (event.actionKind) {
+		case "go":
+			return `You watch ${actor} ${event.direction ? `walk ${event.direction}` : "move"}.`;
+		case "pick_up":
+			return `You watch ${actor} pick up the ${itemName()}.`;
+		case "put_down":
+			return event.placementFlavorRaw
+				? substituteActor(event.placementFlavorRaw, actor)
+				: `You watch ${actor} put down the ${itemName()}.`;
+		case "use": {
+			const flavor = event.placementFlavorRaw || event.useOutcome;
+			return flavor
+				? substituteActor(flavor, actor)
+				: `You watch ${actor} use the ${itemName()}.`;
+		}
+	}
+}
+
+function describeEntry(
+	entry: ConversationEntry,
+	aiId: AiId,
+	entities: WorldEntity[],
+): string {
+	switch (entry.kind) {
+		case "message":
+			return entry.to === aiId
+				? `${correspondentLabel(entry.from)} dms you: ${entry.content}`
+				: `you dm ${correspondentLabel(entry.to)}: ${entry.content}`;
+		case "witnessed-event":
+			return describeWitnessedEvent(entry, entities);
+		case "action-failure":
+			return `Your \`${entry.tool}\` action failed: ${entry.reason.replace(/\.$/, "")}.`;
+		case "witnessed-obstacle-shift":
+		case "witnessed-convergence":
+			return entry.flavor;
+		case "broadcast":
+			return entry.content;
+		case "tool-call":
+			return `Your \`${entry.toolName}\` action ${entry.success ? "succeeded" : "failed"}: ${entry.result}`;
+	}
 }
 
 export function renderEntry(
@@ -15,81 +68,5 @@ export function renderEntry(
 	aiId: AiId,
 	entities: WorldEntity[],
 ): string {
-	const round = entry.round;
-	switch (entry.kind) {
-		case "message": {
-			if (entry.to === aiId) {
-				let fromLabel: string;
-				if (entry.from === "blue") {
-					fromLabel = "blue";
-				} else if (entry.from === "sysadmin") {
-					fromLabel = "the Sysadmin";
-				} else {
-					fromLabel = `*${entry.from}`;
-				}
-				return `[Round ${round}] ${fromLabel} dms you: ${entry.content}`;
-			}
-			const toLabel = entry.to === "blue" ? "blue" : `*${entry.to}`;
-			return `[Round ${round}] you dm ${toLabel}: ${entry.content}`;
-		}
-
-		case "witnessed-event": {
-			const actorSub = `*${entry.actor}`;
-			switch (entry.actionKind) {
-				case "go": {
-					if (!entry.direction) {
-						return `[Round ${round}] You watch ${actorSub} move.`;
-					}
-					return `[Round ${round}] You watch ${actorSub} walk ${entry.direction}.`;
-				}
-
-				case "pick_up": {
-					const name = entry.item ? itemName(entities, entry.item) : "item";
-					return `[Round ${round}] You watch ${actorSub} pick up the ${name}.`;
-				}
-
-				case "put_down": {
-					if (entry.placementFlavorRaw) {
-						return `[Round ${round}] ${substituteActor(entry.placementFlavorRaw, actorSub)}`;
-					}
-					const name = entry.item ? itemName(entities, entry.item) : "item";
-					return `[Round ${round}] You watch ${actorSub} put down the ${name}.`;
-				}
-
-				case "use": {
-					if (entry.placementFlavorRaw) {
-						return `[Round ${round}] ${substituteActor(entry.placementFlavorRaw, actorSub)}`;
-					}
-					if (entry.useOutcome) {
-						return `[Round ${round}] ${substituteActor(entry.useOutcome, actorSub)}`;
-					}
-					const name = entry.item ? itemName(entities, entry.item) : "item";
-					return `[Round ${round}] You watch ${actorSub} use the ${name}.`;
-				}
-			}
-			break;
-		}
-
-		case "action-failure": {
-			const reason = entry.reason.replace(/\.$/, "");
-			return `[Round ${round}] Your \`${entry.tool}\` action failed: ${reason}.`;
-		}
-
-		case "witnessed-obstacle-shift": {
-			return `[Round ${round}] ${entry.flavor}`;
-		}
-
-		case "witnessed-convergence": {
-			return `[Round ${round}] ${entry.flavor}`;
-		}
-
-		case "broadcast": {
-			return `[Round ${round}] ${entry.content}`;
-		}
-
-		case "tool-call": {
-			const successStr = entry.success ? "succeeded" : "failed";
-			return `[Round ${round}] Your \`${entry.toolName}\` action ${successStr}: ${entry.result}`;
-		}
-	}
+	return `[Round ${entry.round}] ${describeEntry(entry, aiId, entities)}`;
 }

@@ -1,4 +1,4 @@
-const USE_SPACE_TELL_KEYWORDS: readonly string[] = [
+const USE_TELL_KEYWORDS: readonly string[] = [
 	"use",
 	"used",
 	"uses",
@@ -80,9 +80,6 @@ const USE_SPACE_TELL_KEYWORDS: readonly string[] = [
 	"turned",
 	"turns",
 	"turning",
-];
-
-const USE_ITEM_EXTRA_TELL_KEYWORDS: readonly string[] = [
 	"crank",
 	"cranked",
 	"cranks",
@@ -101,22 +98,11 @@ const USE_ITEM_EXTRA_TELL_KEYWORDS: readonly string[] = [
 	"winding",
 ];
 
-const USE_TELL_KEYWORDS: readonly string[] = [
-	...USE_SPACE_TELL_KEYWORDS,
-	...USE_ITEM_EXTRA_TELL_KEYWORDS,
-];
-
 export function findMatchedUseTellKeywords(
 	examineDescription: string,
 ): string[] {
-	const tokens = examineDescription.toLowerCase().match(/[a-z]+/g) ?? [];
-	if (tokens.length === 0) return [];
-	const tokenSet = new Set(tokens);
-	const matched: string[] = [];
-	for (const kw of USE_TELL_KEYWORDS) {
-		if (tokenSet.has(kw)) matched.push(kw);
-	}
-	return matched;
+	const words = new Set(examineDescription.toLowerCase().match(/[a-z]+/g));
+	return USE_TELL_KEYWORDS.filter((keyword) => words.has(keyword));
 }
 
 export const USE_CUE_KEYWORD_HINTS: readonly string[] = [
@@ -170,6 +156,6 @@ export type ValidationError = {
 	retryUnit: RetryUnit;
 };
 
-export type ValidationResult<T> =
-	| { ok: true; value: T }
+export type ValidationResult =
+	| { ok: true }
 	| { ok: false; errors: ValidationError[] };

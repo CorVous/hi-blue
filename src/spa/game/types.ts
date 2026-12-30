@@ -71,36 +71,41 @@ export interface ContentPack {
 	wallName: string;
 }
 
-export interface CarryObjective {
+interface ObjectiveBase {
 	id: string;
-	kind: "carry";
 	description: string;
 	satisfactionState: "pending" | "satisfied";
+}
+
+export function emptyContentPack(): ContentPack {
+	return {
+		setting: "",
+		weather: "",
+		timeOfDay: "",
+		entities: [],
+		wallName: "",
+		aiStarts: {},
+	};
+}
+
+export interface CarryObjective extends ObjectiveBase {
+	kind: "carry";
 	objectId: string;
 	spaceId: string;
 }
 
-export interface UseItemObjective {
-	id: string;
+export interface UseItemObjective extends ObjectiveBase {
 	kind: "use_item";
-	description: string;
-	satisfactionState: "pending" | "satisfied";
 	itemId: string;
 }
 
-export interface UseSpaceObjective {
-	id: string;
+export interface UseSpaceObjective extends ObjectiveBase {
 	kind: "use_space";
-	description: string;
-	satisfactionState: "pending" | "satisfied";
 	spaceId: string;
 }
 
-export interface ConvergenceObjective {
-	id: string;
+export interface ConvergenceObjective extends ObjectiveBase {
 	kind: "convergence";
-	description: string;
-	satisfactionState: "pending" | "satisfied";
 	spaceId: string;
 }
 
@@ -127,7 +132,16 @@ export type ActiveComplication =
 
 export const PENDING_DIRECTIVE_TEXT = "";
 
-export interface ComplicationSchedule {
+export function isDirectiveFor(
+	complication: ActiveComplication,
+	aiId: AiId,
+): complication is Extract<ActiveComplication, { kind: "sysadmin_directive" }> {
+	return (
+		complication.kind === "sysadmin_directive" && complication.target === aiId
+	);
+}
+
+interface ComplicationSchedule {
 	countdown: number;
 	settingShiftFired: boolean;
 }

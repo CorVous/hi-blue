@@ -1,3 +1,4 @@
+import { substituteActor } from "./conversation-log";
 import { isGridPosition, positionsEqual } from "./direction";
 import type {
 	AiId,
@@ -5,51 +6,41 @@ import type {
 	CarryObjective,
 	ConvergenceObjective,
 	GameState,
+	GridPosition,
 	Objective,
 	PersonaSpatialState,
 	WorldState,
 } from "./types";
 
+function gridCellOf(world: WorldState, entityId: string): GridPosition | null {
+	const holder = world.entities.find((e) => e.id === entityId)?.holder;
+	return isGridPosition(holder) ? holder : null;
+}
+
+function restOnSameCell(world: WorldState, idA: string, idB: string): boolean {
+	const cellA = gridCellOf(world, idA);
+	const cellB = gridCellOf(world, idB);
+	return cellA !== null && cellB !== null && positionsEqual(cellA, cellB);
+}
+
 export function isCarryObjectiveSatisfied(
 	objective: CarryObjective,
 	world: WorldState,
 ): boolean {
-	const objectEntity = world.entities.find((e) => e.id === objective.objectId);
-	if (!objectEntity) return false;
-
-	if (!isGridPosition(objectEntity.holder)) return false;
-
-	const spaceEntity = world.entities.find((e) => e.id === objective.spaceId);
-	if (!spaceEntity) return false;
-
-	if (!isGridPosition(spaceEntity.holder)) return false;
-
-	return positionsEqual(objectEntity.holder, spaceEntity.holder);
+	return restOnSameCell(world, objective.objectId, objective.spaceId);
 }
 
 export function checkConvergenceTier(
-	objective: ConvergenceObjective,
+	{ spaceId }: ConvergenceObjective,
 	world: WorldState,
 	personaSpatial: Record<AiId, PersonaSpatialState>,
 ): { tier: 0 | 1 | 2; spaceId: string } {
-	const spaceId = objective.spaceId;
-	const spaceEntity = world.entities.find((e) => e.id === spaceId);
-	if (!spaceEntity) return { tier: 0, spaceId };
-
-	if (!isGridPosition(spaceEntity.holder)) return { tier: 0, spaceId };
-
-	const spaceCell = spaceEntity.holder;
-
-	let count = 0;
-	for (const spatial of Object.values(personaSpatial)) {
-		if (positionsEqual(spatial.position, spaceCell)) {
-			count++;
-		}
-	}
-
-	if (count === 0) return { tier: 0, spaceId };
-	if (count === 1) return { tier: 1, spaceId };
-	return { tier: 2, spaceId };
+	const cell = gridCellOf(world, spaceId);
+	if (!cell) return { tier: 0, spaceId };
+	const occupants = Object.values(personaSpatial).filter((spatial) =>
+		positionsEqual(spatial.position, cell),
+	);
+	return { tier: Math.min(occupants.length, 2) as 0 | 1 | 2, spaceId };
 }
 
 export function isObjectiveSatisfied(
@@ -75,59 +66,40 @@ export function checkBudgetExhausted(
 	exhausted: ReadonlySet<AiId> | AiId[],
 	allAiIds: AiId[],
 ): boolean {
-	const exhaustedSet =
-		exhausted instanceof Set ? exhausted : new Set(exhausted);
-	for (const aiId of allAiIds) {
-		if (!exhaustedSet.has(aiId)) return false;
-	}
-	return true;
+	const exhaustedSet = new Set(exhausted);
+	return allAiIds.every((aiId) => exhaustedSet.has(aiId));
 }
 
-export function outcomeOfCompletedGame(
-	state: Pick<GameState, "world" | "objectives" | "exhausted" | "personas">,
-): "win" | "lose" {
-	const allObjectivesSatisfied = checkWinCondition(
-		state.world,
-		state.objectives,
-	);
-	const everyBudgetExhausted = checkBudgetExhausted(
-		state.exhausted,
-		Object.keys(state.personas),
-	);
-	return everyBudgetExhausted && !allObjectivesSatisfied ? "lose" : "win";
+type SettledGame = Pick<
+	GameState,
+	"world" | "objectives" | "exhausted" | "personas"
+>;
+
+export function roundOutcome(state: SettledGame): GameState["outcome"] {
+	if (checkWinCondition(state.world, state.objectives)) return "win";
+	return checkBudgetExhausted(state.exhausted, Object.keys(state.personas))
+		? "lose"
+		: undefined;
+}
+
+export function outcomeOfCompletedGame(state: SettledGame): "win" | "lose" {
+	return roundOutcome(state) ?? "win";
 }
 
 export function checkPlacementFlavor(
 	action: AiTurnAction,
 	world: WorldState,
 ): string | null {
-	const toolCall = action.toolCall;
-	if (!toolCall) return null;
-	const toolName = toolCall.name;
-	if (toolName !== "put_down" && toolName !== "use") return null;
+	const { toolCall } = action;
+	if (toolCall?.name !== "put_down" && toolCall?.name !== "use") return null;
 
-	const itemId = toolCall.args.item;
-	if (!itemId) return null;
+	const object = world.entities.find((e) => e.id === toolCall.args.item);
+	if (object?.kind !== "objective_object") return null;
+	const { id, pairsWithSpaceId, placementFlavor } = object;
+	if (!pairsWithSpaceId || !placementFlavor) return null;
+	if (!restOnSameCell(world, id, pairsWithSpaceId)) return null;
 
-	const objectEntity = world.entities.find((e) => e.id === itemId);
-	if (!objectEntity) return null;
-
-	if (objectEntity.kind !== "objective_object") return null;
-	const spaceId = objectEntity.pairsWithSpaceId;
-	if (!spaceId) return null;
-	const placementFlavor = objectEntity.placementFlavor;
-	if (!placementFlavor) return null;
-
-	if (!isGridPosition(objectEntity.holder)) return null;
-
-	const spaceEntity = world.entities.find((e) => e.id === spaceId);
-	if (!spaceEntity) return null;
-
-	if (!isGridPosition(spaceEntity.holder)) return null;
-
-	if (!positionsEqual(objectEntity.holder, spaceEntity.holder)) return null;
-
-	return placementFlavor.replace(/\{actor\}/g, "you");
+	return substituteActor(placementFlavor, "you");
 }
 
 export function checkUseItemActivation(

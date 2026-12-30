@@ -4,8 +4,7 @@ import { buildOpenAiMessages } from "../openai-message-builder";
 import { buildAiContext } from "../prompt-builder";
 import type { AiId, ConversationEntry, ToolRoundtripMessage } from "../types";
 import { makeTestGame } from "./fixtures/make-game-state";
-
-const SILENT_TURN = "You have received no messages.";
+import { SILENT_TURN } from "./fixtures/prompt-sections";
 
 describe("buildOpenAiMessages", () => {
 	it("empty chat history + no roundtrip + no currentRound → [system, current-state user turn], with no silent-turn anchor", () => {

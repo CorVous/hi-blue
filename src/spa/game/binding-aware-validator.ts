@@ -1,5 +1,5 @@
 import type { BindingSkeleton } from "./binding-prompt-builder.js";
-import { obstacleIds } from "./binding-prompt-builder.js";
+import { bindingId, obstacleIds } from "./binding-prompt-builder.js";
 import type {
 	PackLabel,
 	ValidationError,
@@ -10,7 +10,7 @@ import {
 	USE_CUE_KEYWORD_HINTS,
 } from "./content-pack-validation.js";
 
-interface RawBindingEntity {
+export interface RawBindingEntity {
 	id?: string;
 	name?: string;
 	examineDescription?: string;
@@ -70,19 +70,19 @@ export interface ValidationSchedule {
 	obstacleCount: number;
 }
 
-const CONVERGENCE_TIER_FIELDS = [
+export const CONVERGENCE_TIER_FIELDS = [
 	"convergenceTier1Flavor",
 	"convergenceTier2Flavor",
 	"convergenceTier1ActorFlavor",
 	"convergenceTier2ActorFlavor",
-];
+] as const;
 
-const ACTIVATION_OUTCOME_FIELDS = [
+export const ACTIVATION_OUTCOME_FIELDS = [
 	"activationFlavor",
 	"satisfactionFlavor",
 	"postExamineDescription",
 	"postLookFlavor",
-];
+] as const;
 
 const CARRY_OBJECT_REQUIRED_FIELDS = [
 	"name",
@@ -157,125 +157,70 @@ const WHOLE_PACK_RETRY_UNIT: RetryTarget = {
 	pairId: "",
 };
 
-interface EntityLabel {
-	noun: string;
-	forbiddenReason: string;
+type Report = (error: Omit<ValidationError, "retryUnit">) => void;
+
+type ReporterFor = (retryUnit: RetryTarget) => Report;
+
+function reporter(errors: ValidationError[], retryUnit: RetryTarget): Report {
+	return (error) => {
+		errors.push({ ...error, retryUnit });
+	};
 }
 
-const BINDING_ENTITY_LABEL: EntityLabel = {
-	noun: "Entity",
-	forbiddenReason: " for this binding type",
-};
-const DECOY_LABEL: EntityLabel = { noun: "Decoy", forbiddenReason: "" };
-const OBSTACLE_LABEL: EntityLabel = { noun: "Obstacle", forbiddenReason: "" };
-
-function requiredString(
-	entity: Record<string, unknown>,
-	field: string,
-	entityId: string,
-	retryUnit: RetryTarget,
-	errors: ValidationError[],
-	label: EntityLabel,
-): void {
-	const val = entity[field];
-	if (typeof val !== "string" || val.length === 0) {
-		errors.push({
-			entityId,
-			field,
-			rule: "missing-field",
-			message: `${label.noun} ${entityId}: missing required field "${field}"`,
-			retryUnit,
-		});
-	}
-}
-
-function forbiddenField(
-	entity: Record<string, unknown>,
-	field: string,
-	entityId: string,
-	retryUnit: RetryTarget,
-	errors: ValidationError[],
-	label: EntityLabel,
-): void {
-	if (entity[field] !== undefined) {
-		errors.push({
-			entityId,
-			field,
-			rule: "binding-forbidden-field",
-			message: `${label.noun} ${entityId}: field "${field}" is forbidden${label.forbiddenReason}`,
-			retryUnit,
-		});
-	}
-}
-
-type EntitySubKey = "object" | "space" | "item";
-
-function bindingShapeHint(
-	subKey: EntitySubKey,
-	expectedId: string,
-	retryUnit: RetryTarget,
-): string {
-	switch (retryUnit.kind) {
-		case "carry-binding":
-			return subKey === "object"
-				? `{ "type": "carry", "object": { "id": "${expectedId}", "name": ..., "examineDescription": ..., ... }, "space": { ... } }`
-				: `{ "type": "carry", "object": { ... }, "space": { "id": "${expectedId}", "name": ..., "examineDescription": ..., ... } }`;
-		case "use-space-binding":
-			return `{ "type": "use_space", "space": { "id": "${expectedId}", "name": ..., "examineDescription": ..., "activationFlavor": ..., ... } }`;
-		case "use-item-binding":
-			return `{ "type": "use_item", "item": { "id": "${expectedId}", "name": ..., "examineDescription": ..., "useOutcome": ..., ... } }`;
-		case "convergence-binding":
-			return `{ "type": "convergence", "space": { "id": "${expectedId}", "name": ..., "convergenceTier1Flavor": ..., ... } }`;
-		default:
-			return `{ "id": "${expectedId}", ... }`;
-	}
-}
-
-function checkWrongId(
-	entity: RawBindingEntity,
-	expectedId: string,
-	retryUnit: RetryTarget,
-	errors: ValidationError[],
-	subKey: EntitySubKey,
-): void {
-	if (entity.id !== expectedId) {
-		const actual = entity.id === undefined ? "(missing)" : `"${entity.id}"`;
-		const shape = bindingShapeHint(subKey, expectedId, retryUnit);
-		errors.push({
-			entityId: entity.id ?? "",
-			field: "id",
-			rule: "wrong-id",
-			message:
-				`The "${subKey}" sub-object inside this binding must include a top-level string field "id" equal to "${expectedId}". ` +
-				`Got ${actual}. Required shape: ${shape}`,
-			retryUnit,
-		});
-	}
-}
-
-function hasText(value: string | undefined): value is string {
+function hasText(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0;
 }
 
-function useCueHintList(): string {
-	return USE_CUE_KEYWORD_HINTS.map((k) => `"${k}"`).join(", ");
+function quotedList(words: readonly string[]): string {
+	return words.map((word) => `"${word}"`).join(", ");
 }
 
-interface EntityCheckContext {
-	entity: RawBindingEntity;
-	entityId: string;
-	skeletonId: string | undefined;
-	retryUnit: RetryTarget;
-	errors: ValidationError[];
-	warnings: ValidationError[];
+interface FieldRules {
+	noun: string;
+	required: readonly string[];
+	forbidden?: readonly string[];
+	forbiddenReason?: string;
 }
+
+function checkFields(
+	entity: Record<string, unknown>,
+	entityId: string,
+	{ noun, required, forbidden = [], forbiddenReason = "" }: FieldRules,
+	report: Report,
+): void {
+	for (const field of required) {
+		if (hasText(entity[field])) continue;
+		report({
+			entityId,
+			field,
+			rule: "missing-field",
+			message: `${noun} ${entityId}: missing required field "${field}"`,
+		});
+	}
+	for (const field of forbidden) {
+		if (entity[field] === undefined) continue;
+		report({
+			entityId,
+			field,
+			rule: "binding-forbidden-field",
+			message: `${noun} ${entityId}: field "${field}" is forbidden${forbiddenReason}`,
+		});
+	}
+}
+
+type ExtraCheck = (
+	entity: RawBindingEntity,
+	entityId: string,
+	report: Report,
+) => void;
 
 interface BindingEntityRule {
-	subKey: EntitySubKey;
-	skeletonId: (sk: BindingSkeleton) => string | undefined;
+	subKey: "object" | "space" | "item";
+	expectedId: (sk: BindingSkeleton) => string | undefined;
+	shape: (id: string) => string;
 	required: readonly string[];
-	forbidden: readonly string[];
-	extraCheck: (ctx: EntityCheckContext) => void;
+	forbidden?: readonly string[];
+	extraCheck?: ExtraCheck;
 }
 
 interface BindingRule {
@@ -284,94 +229,53 @@ interface BindingRule {
 	entities: readonly BindingEntityRule[];
 }
 
-function requireActorInPlacement({
-	entity,
-	entityId,
-	skeletonId,
-	retryUnit,
-	errors,
-}: EntityCheckContext): void {
-	if (
-		hasText(entity.placementFlavor) &&
-		!entity.placementFlavor.includes("{actor}")
-	) {
-		errors.push({
+const requireActorInPlacement: ExtraCheck = (entity, entityId, report) => {
+	if (!hasText(entity.placementFlavor)) return;
+	if (entity.placementFlavor.includes("{actor}")) return;
+	report({
+		entityId,
+		field: "placementFlavor",
+		rule: "actor-presence",
+		message: `Carry object ${entityId}: placementFlavor must contain "{actor}"`,
+	});
+};
+
+function requireUseCue(label: string): ExtraCheck {
+	return ({ examineDescription }, entityId, report) => {
+		if (!hasText(examineDescription)) return;
+		if (findMatchedUseTellKeywords(examineDescription).length > 0) return;
+		report({
 			entityId,
-			field: "placementFlavor",
-			rule: "actor-presence",
-			message: `Carry object ${skeletonId}: placementFlavor must contain "{actor}"`,
-			retryUnit,
+			field: "examineDescription",
+			rule: "verb-of-activation",
+			message: `${label} ${entityId}: examineDescription must contain at least one use-cue keyword (e.g. ${quotedList(USE_CUE_KEYWORD_HINTS)}). Current text: ${JSON.stringify(examineDescription)}`,
 		});
-	}
-}
-
-function warnOnUseCue(label: string, suffix: string) {
-	return ({
-		entity,
-		entityId,
-		skeletonId,
-		retryUnit,
-		warnings,
-	}: EntityCheckContext): void => {
-		if (
-			hasText(entity.examineDescription) &&
-			findMatchedUseTellKeywords(entity.examineDescription).length > 0
-		) {
-			warnings.push({
-				entityId,
-				field: "examineDescription",
-				rule: "binding-forbidden-field",
-				message: `${label} ${skeletonId}: examineDescription contains a use-cue keyword (warning only${suffix})`,
-				retryUnit,
-			});
-		}
-	};
-}
-
-function requireUseCue(label: string) {
-	return ({
-		entity,
-		entityId,
-		skeletonId,
-		retryUnit,
-		errors,
-	}: EntityCheckContext): void => {
-		if (
-			hasText(entity.examineDescription) &&
-			findMatchedUseTellKeywords(entity.examineDescription).length === 0
-		) {
-			errors.push({
-				entityId,
-				field: "examineDescription",
-				rule: "verb-of-activation",
-				message: `${label} ${skeletonId}: examineDescription must contain at least one use-cue keyword (e.g. ${useCueHintList()}). Current text: ${JSON.stringify(entity.examineDescription)}`,
-				retryUnit,
-			});
-		}
 	};
 }
 
 const BINDING_RULES: Readonly<Record<BindingSkeleton["type"], BindingRule>> = {
 	carry: {
 		label: "Carry",
-		retryUnit: (i) => ({ kind: "carry-binding", bindingId: `carry-${i}` }),
+		retryUnit: (i) => ({
+			kind: "carry-binding",
+			bindingId: bindingId("carry", i),
+		}),
 		entities: [
 			{
 				subKey: "object",
-				skeletonId: (sk) => sk.objectId,
+				expectedId: (sk) => sk.objectId,
+				shape: (id) =>
+					`{ "type": "carry", "object": { "id": "${id}", "name": ..., "examineDescription": ..., ... }, "space": { ... } }`,
 				required: CARRY_OBJECT_REQUIRED_FIELDS,
-				forbidden: [],
 				extraCheck: requireActorInPlacement,
 			},
 			{
 				subKey: "space",
-				skeletonId: (sk) => sk.spaceId,
+				expectedId: (sk) => sk.spaceId,
+				shape: (id) =>
+					`{ "type": "carry", "object": { ... }, "space": { "id": "${id}", "name": ..., "examineDescription": ..., ... } }`,
 				required: CARRY_SPACE_REQUIRED_FIELDS,
 				forbidden: CARRY_SPACE_FORBIDDEN_FIELDS,
-				extraCheck: warnOnUseCue(
-					"Carry space",
-					" — carry spaces should not have use-cue",
-				),
 			},
 		],
 	},
@@ -379,12 +283,14 @@ const BINDING_RULES: Readonly<Record<BindingSkeleton["type"], BindingRule>> = {
 		label: "UseSpace",
 		retryUnit: (i) => ({
 			kind: "use-space-binding",
-			bindingId: `useSpace-${i}`,
+			bindingId: bindingId("use_space", i),
 		}),
 		entities: [
 			{
 				subKey: "space",
-				skeletonId: (sk) => sk.spaceId,
+				expectedId: (sk) => sk.spaceId,
+				shape: (id) =>
+					`{ "type": "use_space", "space": { "id": "${id}", "name": ..., "examineDescription": ..., "activationFlavor": ..., ... } }`,
 				required: USE_SPACE_REQUIRED_FIELDS,
 				forbidden: USE_SPACE_FORBIDDEN_FIELDS,
 				extraCheck: requireUseCue("UseSpace space"),
@@ -393,13 +299,17 @@ const BINDING_RULES: Readonly<Record<BindingSkeleton["type"], BindingRule>> = {
 	},
 	use_item: {
 		label: "UseItem",
-		retryUnit: (i) => ({ kind: "use-item-binding", bindingId: `useItem-${i}` }),
+		retryUnit: (i) => ({
+			kind: "use-item-binding",
+			bindingId: bindingId("use_item", i),
+		}),
 		entities: [
 			{
 				subKey: "item",
-				skeletonId: (sk) => sk.itemId,
+				expectedId: (sk) => sk.itemId,
+				shape: (id) =>
+					`{ "type": "use_item", "item": { "id": "${id}", "name": ..., "examineDescription": ..., "useOutcome": ..., ... } }`,
 				required: USE_ITEM_REQUIRED_FIELDS,
-				forbidden: [],
 				extraCheck: requireUseCue("UseItem item"),
 			},
 		],
@@ -408,15 +318,16 @@ const BINDING_RULES: Readonly<Record<BindingSkeleton["type"], BindingRule>> = {
 		label: "Convergence",
 		retryUnit: (i) => ({
 			kind: "convergence-binding",
-			bindingId: `convergence-${i}`,
+			bindingId: bindingId("convergence", i),
 		}),
 		entities: [
 			{
 				subKey: "space",
-				skeletonId: (sk) => sk.spaceId,
+				expectedId: (sk) => sk.spaceId,
+				shape: (id) =>
+					`{ "type": "convergence", "space": { "id": "${id}", "name": ..., "convergenceTier1Flavor": ..., ... } }`,
 				required: CONVERGENCE_SPACE_REQUIRED_FIELDS,
 				forbidden: CONVERGENCE_SPACE_FORBIDDEN_FIELDS,
-				extraCheck: warnOnUseCue("Convergence space", ""),
 			},
 		],
 	},
@@ -425,337 +336,257 @@ const BINDING_RULES: Readonly<Record<BindingSkeleton["type"], BindingRule>> = {
 function validateBindingEntity(
 	binding: RawBinding,
 	sk: BindingSkeleton,
-	rule: BindingRule,
+	label: string,
 	entityRule: BindingEntityRule,
-	retryUnit: RetryTarget,
-	warnings: ValidationError[],
-	errors: ValidationError[],
+	report: Report,
 ): void {
-	const { subKey } = entityRule;
+	const { subKey, required, forbidden = [], extraCheck } = entityRule;
 	const entity = binding[subKey];
-	const skeletonId = entityRule.skeletonId(sk);
-	const entityId = skeletonId ?? "";
+	const expectedId = entityRule.expectedId(sk) ?? "";
+	const shape = entityRule.shape(expectedId);
 
 	if (!entity || typeof entity !== "object") {
-		errors.push({
-			entityId,
+		report({
+			entityId: expectedId,
 			field: subKey,
 			rule: "missing-field",
 			message:
-				`${rule.label} binding: the binding object has no "${subKey}" key. ` +
-				`Add a top-level "${subKey}" sub-object with id "${entityId}". Required shape: ${bindingShapeHint(subKey, entityId, retryUnit)}`,
-			retryUnit,
+				`${label} binding: the binding object has no "${subKey}" key. ` +
+				`Add a top-level "${subKey}" sub-object with id "${expectedId}". Required shape: ${shape}`,
 		});
 		return;
 	}
 
-	checkWrongId(entity, entityId, retryUnit, errors, subKey);
-	for (const f of entityRule.required) {
-		requiredString(
-			entity,
-			f,
-			entityId,
-			retryUnit,
-			errors,
-			BINDING_ENTITY_LABEL,
-		);
+	if (entity.id !== expectedId) {
+		const actual = entity.id === undefined ? "(missing)" : `"${entity.id}"`;
+		report({
+			entityId: entity.id ?? "",
+			field: "id",
+			rule: "wrong-id",
+			message:
+				`The "${subKey}" sub-object inside this binding must include a top-level string field "id" equal to "${expectedId}". ` +
+				`Got ${actual}. Required shape: ${shape}`,
+		});
 	}
-	for (const f of entityRule.forbidden) {
-		forbiddenField(
-			entity,
-			f,
-			entityId,
-			retryUnit,
-			errors,
-			BINDING_ENTITY_LABEL,
-		);
-	}
-	entityRule.extraCheck({
+	checkFields(
 		entity,
-		entityId,
-		skeletonId,
-		retryUnit,
-		errors,
-		warnings,
-	});
+		expectedId,
+		{
+			noun: "Entity",
+			required,
+			forbidden,
+			forbiddenReason: " for this binding type",
+		},
+		report,
+	);
+	extraCheck?.(entity, expectedId, report);
 }
 
-function validateBinding(
-	binding: RawBinding,
-	sk: BindingSkeleton,
-	bindingIndex: number,
-	warnings: ValidationError[],
-	errors: ValidationError[],
-): void {
-	const rule = BINDING_RULES[sk.type];
-	const retryUnit = rule.retryUnit(bindingIndex);
-	for (const entityRule of rule.entities) {
-		validateBindingEntity(
-			binding,
-			sk,
-			rule,
-			entityRule,
-			retryUnit,
-			warnings,
-			errors,
-		);
+function checkListedId(
+	noun: string,
+	actualId: string | undefined,
+	expectedId: string,
+	report: Report,
+): string {
+	if (actualId !== expectedId) {
+		report({
+			entityId: actualId ?? "",
+			field: "id",
+			rule: "wrong-id",
+			message: `${noun} id "${actualId}" does not match expected id "${expectedId}"`,
+		});
 	}
+	return actualId ?? expectedId;
 }
 
 function validateDecoy(
 	decoy: RawDecoy,
 	expectedId: string,
-	errors: ValidationError[],
+	report: Report,
 ): void {
-	const retryUnit = {
-		kind: "decoy" as const,
-		decoyId: expectedId,
-	};
-
-	if (decoy.id !== expectedId) {
-		errors.push({
-			entityId: decoy.id ?? "",
-			field: "id",
-			rule: "wrong-id",
-			message: `Decoy id "${decoy.id}" does not match expected id "${expectedId}"`,
-			retryUnit,
-		});
-	}
-
-	const entityId = decoy.id ?? expectedId;
-	for (const f of DECOY_REQUIRED_FIELDS) {
-		requiredString(decoy, f, entityId, retryUnit, errors, DECOY_LABEL);
-	}
-	for (const f of DECOY_FORBIDDEN_FIELDS) {
-		forbiddenField(decoy, f, entityId, retryUnit, errors, DECOY_LABEL);
-	}
-	if (hasText(decoy.examineDescription)) {
-		const matched = findMatchedUseTellKeywords(decoy.examineDescription);
-		if (matched.length > 0) {
-			const matchedList = matched.map((k) => `"${k}"`).join(", ");
-			errors.push({
-				entityId,
-				field: "examineDescription",
-				rule: "verb-of-activation",
-				message: `Decoy ${entityId}: examineDescription must NOT contain any use-cue keyword — found forbidden keyword(s): ${matchedList}. Rewrite the examineDescription using only neutral descriptive language (no activation/control verbs, no control nouns like "lever"/"button"/"switch"/"dial").`,
-				retryUnit,
-			});
-		}
-	}
+	const entityId = checkListedId("Decoy", decoy.id, expectedId, report);
+	checkFields(
+		decoy,
+		entityId,
+		{
+			noun: "Decoy",
+			required: DECOY_REQUIRED_FIELDS,
+			forbidden: DECOY_FORBIDDEN_FIELDS,
+		},
+		report,
+	);
+	if (!hasText(decoy.examineDescription)) return;
+	const matched = findMatchedUseTellKeywords(decoy.examineDescription);
+	if (matched.length === 0) return;
+	report({
+		entityId,
+		field: "examineDescription",
+		rule: "verb-of-activation",
+		message: `Decoy ${entityId}: examineDescription must NOT contain any use-cue keyword — found forbidden keyword(s): ${quotedList(matched)}. Rewrite the examineDescription using only neutral descriptive language (no activation/control verbs, no control nouns like "lever"/"button"/"switch"/"dial").`,
+	});
 }
 
 function validateObstacle(
 	obstacle: RawObstacle,
 	expectedId: string,
-	errors: ValidationError[],
+	report: Report,
 ): void {
-	const retryUnit = {
-		kind: "obstacle" as const,
-		entityId: expectedId,
-	};
-
-	if (obstacle.id !== expectedId) {
-		errors.push({
-			entityId: obstacle.id ?? "",
-			field: "id",
-			rule: "wrong-id",
-			message: `Obstacle id "${obstacle.id}" does not match expected id "${expectedId}"`,
-			retryUnit,
-		});
-	}
-
-	const entityId = obstacle.id ?? expectedId;
-	for (const f of OBSTACLE_REQUIRED_FIELDS) {
-		requiredString(obstacle, f, entityId, retryUnit, errors, OBSTACLE_LABEL);
-	}
-	if (
-		typeof obstacle.shiftFlavor === "string" &&
-		obstacle.shiftFlavor.includes("{actor}")
-	) {
-		errors.push({
+	const entityId = checkListedId("Obstacle", obstacle.id, expectedId, report);
+	checkFields(
+		obstacle,
+		entityId,
+		{ noun: "Obstacle", required: OBSTACLE_REQUIRED_FIELDS },
+		report,
+	);
+	if (hasText(obstacle.shiftFlavor) && obstacle.shiftFlavor.includes("{actor}"))
+		report({
 			entityId,
 			field: "shiftFlavor",
 			rule: "actor-exclusion",
 			message: `Obstacle ${entityId}: shiftFlavor must not contain "{actor}"`,
-			retryUnit,
 		});
-	}
 }
 
 function validateBoundPack(
 	pack: RawBoundPack,
 	schedule: ValidationSchedule,
-	errors: ValidationError[],
-	warnings: ValidationError[],
+	reporterFor: ReporterFor,
 ): void {
 	const bindings = pack.bindings ?? [];
 	const decoys = pack.decoys ?? [];
 	const obstacles = pack.obstacles ?? [];
+	const reportPack = reporterFor(WHOLE_PACK_RETRY_UNIT);
 
 	for (const field of PACK_REQUIRED_FIELDS) {
 		const value = pack[field];
-		if (typeof value !== "string" || value.trim().length === 0) {
-			errors.push({
-				entityId: "",
-				field,
-				rule: "missing-field",
-				message: `Pack is missing required top-level string field "${field}"`,
-				retryUnit: WHOLE_PACK_RETRY_UNIT,
-			});
-		}
+		if (typeof value === "string" && value.trim().length > 0) continue;
+		reportPack({
+			entityId: "",
+			field,
+			rule: "missing-field",
+			message: `Pack is missing required top-level string field "${field}"`,
+		});
 	}
 
 	for (const [i, sk] of schedule.skeletons.entries()) {
 		const binding = bindings[i];
 		if (!binding) {
-			errors.push({
+			reportPack({
 				entityId: "",
 				field: "bindings",
 				rule: "missing-field",
 				message: `Binding ${i} is missing`,
-				retryUnit: WHOLE_PACK_RETRY_UNIT,
 			});
 			continue;
 		}
-
-		validateBinding(binding, sk, i, warnings, errors);
+		const { label, retryUnit, entities } = BINDING_RULES[sk.type];
+		const report = reporterFor(retryUnit(i));
+		for (const entityRule of entities) {
+			validateBindingEntity(binding, sk, label, entityRule, report);
+		}
 	}
 
 	if (decoys.length !== schedule.decoys.length) {
-		errors.push({
+		reportPack({
 			entityId: "",
 			field: "decoys",
 			rule: "wrong-count",
 			message: `Expected ${schedule.decoys.length} decoys, got ${decoys.length}`,
-			retryUnit: WHOLE_PACK_RETRY_UNIT,
 		});
 	} else {
-		for (const [i, expectedDecoy] of schedule.decoys.entries()) {
+		for (const [i, { id }] of schedule.decoys.entries()) {
+			const report = reporterFor({ kind: "decoy", decoyId: id });
 			const decoy = decoys[i];
-			if (!decoy) {
-				errors.push({
-					entityId: expectedDecoy.id,
+			if (decoy) validateDecoy(decoy, id, report);
+			else
+				report({
+					entityId: id,
 					field: "decoys",
 					rule: "missing-field",
 					message: `Decoy ${i} is missing`,
-					retryUnit: { kind: "decoy", decoyId: expectedDecoy.id },
 				});
-				continue;
-			}
-			validateDecoy(decoy, expectedDecoy.id, errors);
 		}
 	}
 
+	const expectedObstacleIds = obstacleIds(schedule.obstacleCount);
 	if (obstacles.length !== schedule.obstacleCount) {
-		const expectedIds = obstacleIds(schedule.obstacleCount)
-			.map((id) => `"${id}"`)
-			.join(", ");
-		errors.push({
+		reportPack({
 			entityId: "",
 			field: "obstacles",
 			rule: "wrong-count",
-			message: `Expected exactly ${schedule.obstacleCount} obstacles (${expectedIds || "none"}), got ${obstacles.length}`,
-			retryUnit: WHOLE_PACK_RETRY_UNIT,
+			message: `Expected exactly ${schedule.obstacleCount} obstacles (${quotedList(expectedObstacleIds) || "none"}), got ${obstacles.length}`,
 		});
 	}
-
-	for (const [i, expectedId] of obstacleIds(schedule.obstacleCount).entries()) {
+	for (const [i, id] of expectedObstacleIds.entries()) {
+		const report = reporterFor({ kind: "obstacle", entityId: id });
 		const obstacle = obstacles[i];
-		if (!obstacle) {
-			errors.push({
-				entityId: expectedId,
+		if (obstacle) validateObstacle(obstacle, id, report);
+		else
+			report({
+				entityId: id,
 				field: "obstacles",
 				rule: "missing-field",
-				message: `Obstacle ${i} (id="${expectedId}") is missing`,
-				retryUnit: { kind: "obstacle", entityId: expectedId },
+				message: `Obstacle ${i} (id="${id}") is missing`,
 			});
-			continue;
-		}
-		validateObstacle(obstacle, expectedId, errors);
 	}
-}
-
-function labelWithPack(
-	error: ValidationError,
-	pack: PackLabel,
-): ValidationError {
-	return { ...error, retryUnit: { ...error.retryUnit, pack } };
-}
-
-function validateLabelledPack(
-	pack: RawBoundPack | undefined,
-	label: PackLabel,
-	schedule: ValidationSchedule,
-	errors: ValidationError[],
-	warnings: ValidationError[],
-): void {
-	const packErrors: ValidationError[] = [];
-	const packWarnings: ValidationError[] = [];
-	if (!pack || typeof pack !== "object") {
-		packErrors.push({
-			entityId: "",
-			field: `pack${label}`,
-			rule: "missing-field",
-			message: `Phase 0 missing pack${label}`,
-			retryUnit: WHOLE_PACK_RETRY_UNIT,
-		});
-	} else {
-		validateBoundPack(pack, schedule, packErrors, packWarnings);
-	}
-	errors.push(...packErrors.map((e) => labelWithPack(e, label)));
-	warnings.push(...packWarnings.map((w) => labelWithPack(w, label)));
 }
 
 export function validateBoundDualContentPack(
 	rawResponse: unknown,
 	schedule: ValidationSchedule,
-): ValidationResult<{ warnings: ValidationError[] }> {
+): ValidationResult {
 	const errors: ValidationError[] = [];
-	const warnings: ValidationError[] = [];
+	const reportRoot = reporter(errors, WHOLE_PACK_RETRY_UNIT);
 
 	if (rawResponse == null || typeof rawResponse !== "object") {
-		errors.push({
+		reportRoot({
 			entityId: "",
 			field: "<root>",
 			rule: "structural",
 			message: "Response is not an object",
-			retryUnit: WHOLE_PACK_RETRY_UNIT,
 		});
 		return { ok: false, errors };
 	}
 
-	const resp = rawResponse as Record<string, unknown>;
-	const phases = resp.phases as
-		| Array<{ packA?: RawBoundPack; packB?: RawBoundPack }>
-		| undefined;
-
+	const { phases } = rawResponse as { phases?: unknown };
 	if (!Array.isArray(phases) || phases.length === 0) {
-		errors.push({
+		reportRoot({
 			entityId: "",
 			field: "phases",
 			rule: "missing-field",
 			message: "Response missing 'phases' array",
-			retryUnit: WHOLE_PACK_RETRY_UNIT,
 		});
 		return { ok: false, errors };
 	}
 
-	const phase = phases[0];
+	const phase = phases[0] as Partial<
+		Record<`pack${PackLabel}`, RawBoundPack>
+	> | null;
 	if (!phase) {
-		errors.push({
+		reportRoot({
 			entityId: "",
 			field: "phases[0]",
 			rule: "structural",
 			message: "Phase 0 is missing",
-			retryUnit: WHOLE_PACK_RETRY_UNIT,
 		});
 		return { ok: false, errors };
 	}
 
-	validateLabelledPack(phase.packA, "A", schedule, errors, warnings);
-	validateLabelledPack(phase.packB, "B", schedule, errors, warnings);
+	for (const label of ["A", "B"] as const) {
+		const reporterFor: ReporterFor = (retryUnit) =>
+			reporter(errors, { ...retryUnit, pack: label });
+		const pack = phase[`pack${label}`];
+		if (pack && typeof pack === "object") {
+			validateBoundPack(pack, schedule, reporterFor);
+		} else {
+			reporterFor(WHOLE_PACK_RETRY_UNIT)({
+				entityId: "",
+				field: `pack${label}`,
+				rule: "missing-field",
+				message: `Phase 0 missing pack${label}`,
+			});
+		}
+	}
 
-	return errors.length === 0
-		? { ok: true, value: { warnings } }
-		: { ok: false, errors };
+	return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }

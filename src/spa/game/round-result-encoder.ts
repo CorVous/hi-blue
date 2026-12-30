@@ -26,8 +26,7 @@ export function encodeRoundResult(
 	for (const aiId of Object.keys(personas)) {
 		events.push({ type: "ai_start", aiId });
 
-		const log = phaseAfter.conversationLogs[aiId] ?? [];
-		for (const entry of log) {
+		for (const entry of phaseAfter.conversationLogs[aiId] ?? []) {
 			const inBlueThread =
 				entry.kind === "message" &&
 				(entry.from === "blue" || entry.to === "blue");
@@ -54,17 +53,11 @@ export function encodeRoundResult(
 	}
 
 	if (result.chatLockoutTriggered) {
-		events.push({
-			type: "chat_lockout",
-			aiId: result.chatLockoutTriggered.aiId,
-			message: result.chatLockoutTriggered.message,
-		});
+		events.push({ type: "chat_lockout", ...result.chatLockoutTriggered });
 	}
 
-	if (result.chatLockoutsResolved) {
-		for (const aiId of result.chatLockoutsResolved) {
-			events.push({ type: "chat_lockout_resolved", aiId });
-		}
+	for (const aiId of result.chatLockoutsResolved ?? []) {
+		events.push({ type: "chat_lockout_resolved", aiId });
 	}
 
 	if (result.gameEnded) {

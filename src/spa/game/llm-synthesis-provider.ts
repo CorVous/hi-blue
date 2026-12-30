@@ -1,9 +1,5 @@
-import { chatCompletionJson, isRetryPointless } from "../llm-client.js";
-import {
-	parseJsonCompletion,
-	retryDelayMs,
-	sleepUnlessAborted,
-} from "./json-completion.js";
+import { asRecord } from "../json-narrowing.js";
+import { JsonModeProvider } from "./json-completion.js";
 
 export const SYNTHESIS_SYSTEM_PROMPT = `You MUST always respond in English. You MUST reason in English.
 You write AI personality blurbs and voice examples for a text-based game. Given a list of personas, each with two temperaments and a persona goal, produce one blurb and exactly 3 voiceExamples per persona.
@@ -28,14 +24,14 @@ When typing quirks are supplied for a persona, each voice example MUST follow th
 You MUST return ONLY valid JSON with this exact shape (no markdown, no preamble):
 {"personas": [{"id": "<input id>", "blurb": "<text>", "voiceExamples": ["<line>", "<line>", "<line>"]}, ...]}\n\nYou MUST echo the input id field verbatim. The array MUST contain exactly one entry per input persona, in any order.`;
 
-export function buildSynthesisUserMessage(
-	input: Array<{
-		id: string;
-		temperaments: [string, string];
-		personaGoal: string;
-		typingQuirks?: [string, string, ...string[]];
-	}>,
-): string {
+export interface SynthesisInput {
+	id: string;
+	temperaments: [string, string];
+	personaGoal: string;
+	typingQuirks?: [string, string, ...string[]];
+}
+
+export function buildSynthesisUserMessage(input: SynthesisInput[]): string {
 	const items = input.map((p) => {
 		let line = `id: ${JSON.stringify(p.id)}, temperaments: [${JSON.stringify(p.temperaments[0])}, ${JSON.stringify(p.temperaments[1])}], personaGoal: ${JSON.stringify(p.personaGoal)}`;
 		if (p.typingQuirks) {
@@ -53,14 +49,7 @@ export class SynthesisError extends Error {
 	}
 }
 
-export interface SynthesisInput {
-	id: string;
-	temperaments: [string, string];
-	personaGoal: string;
-	typingQuirks?: [string, string, ...string[]];
-}
-
-export interface SynthesisResult {
+interface SynthesisResult {
 	personas: Array<{ id: string; blurb: string; voiceExamples: string[] }>;
 }
 
@@ -72,10 +61,10 @@ const VOICE_EXAMPLES_PER_PERSONA = 3;
 const SYNTHESIS_RETRY_BACKOFF_MS = 1_000;
 
 function validateResult(raw: unknown, inputIds: string[]): SynthesisResult {
-	if (raw == null || typeof raw !== "object") {
+	const obj = asRecord(raw);
+	if (!obj) {
 		throw new SynthesisError("synthesis response is not an object");
 	}
-	const obj = raw as Record<string, unknown>;
 	if (!Array.isArray(obj.personas)) {
 		throw new SynthesisError("synthesis response missing personas array");
 	}
@@ -86,13 +75,12 @@ function validateResult(raw: unknown, inputIds: string[]): SynthesisResult {
 		);
 	}
 	const seen = new Set<string>();
-	const result: Array<{ id: string; blurb: string; voiceExamples: string[] }> =
-		[];
+	const result: SynthesisResult["personas"] = [];
 	for (const p of personas) {
-		if (p == null || typeof p !== "object") {
+		const entry = asRecord(p);
+		if (!entry) {
 			throw new SynthesisError("synthesis persona entry is not an object");
 		}
-		const entry = p as Record<string, unknown>;
 		if (typeof entry.id !== "string" || typeof entry.blurb !== "string") {
 			throw new SynthesisError(
 				"synthesis persona entry missing string id or blurb",
@@ -140,52 +128,31 @@ function validateResult(raw: unknown, inputIds: string[]): SynthesisResult {
 	return { personas: result };
 }
 
-export class BrowserSynthesisProvider implements LlmSynthesisProvider {
-	private readonly disableReasoning: boolean;
-	private readonly chatFn: typeof chatCompletionJson;
-	private readonly signal: AbortSignal | undefined;
-
-	constructor(
-		opts: {
-			disableReasoning?: boolean;
-			chatFn?: typeof chatCompletionJson;
-			signal?: AbortSignal;
-		} = {},
-	) {
-		this.disableReasoning = opts.disableReasoning ?? false;
-		this.chatFn = opts.chatFn ?? chatCompletionJson;
-		this.signal = opts.signal;
-	}
-
+export class BrowserSynthesisProvider
+	extends JsonModeProvider
+	implements LlmSynthesisProvider
+{
 	async synthesizePersonas(input: SynthesisInput[]): Promise<SynthesisResult> {
-		const inputIds = input.map((p) => p.id);
-		const messages = [
-			{ role: "system" as const, content: SYNTHESIS_SYSTEM_PROMPT },
-			{ role: "user" as const, content: buildSynthesisUserMessage(input) },
-		];
-
 		const attemptSynthesis = async (): Promise<SynthesisResult> => {
-			const result = await this.chatFn({
-				messages,
-				disableReasoning: this.disableReasoning,
-				...(this.signal !== undefined ? { signal: this.signal } : {}),
-			});
-			const { parsed } = parseJsonCompletion(
-				result,
+			const { parsed } = await this.completeJson(
+				[
+					{ role: "system", content: SYNTHESIS_SYSTEM_PROMPT },
+					{ role: "user", content: buildSynthesisUserMessage(input) },
+				],
 				"synthesis",
-				(message) => new SynthesisError(message),
+				SynthesisError,
 			);
-			return validateResult(parsed, inputIds);
+			return validateResult(
+				parsed,
+				input.map((p) => p.id),
+			);
 		};
 
 		try {
 			return await attemptSynthesis();
 		} catch (err) {
-			if (isRetryPointless(err) || this.signal?.aborted) throw err;
-			await sleepUnlessAborted(
-				retryDelayMs(err, SYNTHESIS_RETRY_BACKOFF_MS),
-				this.signal,
-			);
+			if (this.isFinalError(err)) throw err;
+			await this.backOff(err, SYNTHESIS_RETRY_BACKOFF_MS);
 			return await attemptSynthesis();
 		}
 	}

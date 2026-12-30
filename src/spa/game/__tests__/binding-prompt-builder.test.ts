@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { buildDualBindingPrompt } from "../binding-prompt-builder.js";
+import {
+	buildDualBindingPrompt,
+	DECOY_IDS,
+	mintSkeleton,
+} from "../binding-prompt-builder.js";
 import type { ObjectiveType } from "../types.js";
 
 function promptForSettingA(
@@ -10,17 +14,23 @@ function promptForSettingA(
 	timeOfDayA: string,
 	obstacleCount: number,
 ) {
-	return buildDualBindingPrompt(
-		types,
-		settingA,
-		"forest clearing",
-		theme,
-		weatherA,
-		"clear",
-		timeOfDayA,
-		"dusk",
-		obstacleCount,
-	);
+	const skeletons = types.map(mintSkeleton);
+	return {
+		skeletons,
+		decoys: DECOY_IDS.map((id) => ({ id })),
+		userMessage: buildDualBindingPrompt({
+			settingA,
+			settingB: "forest clearing",
+			theme,
+			weatherA,
+			weatherB: "clear",
+			timeOfDayA,
+			timeOfDayB: "dusk",
+			bindings: skeletons,
+			decoyIds: DECOY_IDS,
+			obstacleCount,
+		}),
+	};
 }
 
 describe("buildDualBindingPrompt — ID minting", () => {
@@ -148,15 +158,12 @@ describe("buildDualBindingPrompt — userMessage", () => {
 describe("buildDualBindingPrompt", () => {
 	it("produces a single userMessage referencing both settings", () => {
 		const types: ObjectiveType[] = ["carry", "use_item"];
-		const { userMessage } = buildDualBindingPrompt(
+		const { userMessage } = promptForSettingA(
 			types,
 			"subway station",
-			"forest clearing",
 			"magical",
 			"foggy",
-			"clear",
 			"dawn",
-			"dusk",
 			2,
 		);
 		expect(userMessage).toContain("subway station");

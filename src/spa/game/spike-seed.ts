@@ -7,7 +7,7 @@ export function setSpikeSeed(seed: number | null): void {
 	masterSpikeSeed = seed;
 }
 
-export type SpikeRngLabel = "personas" | "contentPack" | "gameSession";
+type SpikeRngLabel = "personas" | "contentPack" | "gameSession";
 
 function fnv1aHash32(label: string): number {
 	let h = FNV1A_32_OFFSET_BASIS;
@@ -18,7 +18,7 @@ function fnv1aHash32(label: string): number {
 	return h >>> 0;
 }
 
-function mulberry32(seed: number): () => number {
+export function mulberry32(seed: number): () => number {
 	let s = seed | 0;
 	return () => {
 		s = (s + 0x6d2b79f5) | 0;

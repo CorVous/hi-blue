@@ -1,9 +1,8 @@
 import { SYSADMIN_DIRECTIVE_POOL } from "../../content/pools.js";
+import { pickFrom } from "./shuffle.js";
 
 export function drawDirectiveText(rng: () => number): string {
-	const idx = Math.floor(rng() * SYSADMIN_DIRECTIVE_POOL.length);
-	// biome-ignore lint/style/noNonNullAssertion: bounded index into non-empty pool
-	return SYSADMIN_DIRECTIVE_POOL[idx]!;
+	return pickFrom(rng, SYSADMIN_DIRECTIVE_POOL);
 }
 
 export function formatDirectiveDelivery(directive: string): string {

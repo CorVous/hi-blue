@@ -1,4 +1,4 @@
-import { GRID_COLS, GRID_ROWS } from "./direction.js";
+import { cellAtIndex, TOTAL_CELLS } from "./direction.js";
 import { buildObjectiveRecords } from "./objective-record-builder.js";
 import {
 	boundSpaces,
@@ -7,19 +7,16 @@ import {
 	obstacles,
 	standaloneObjectives,
 } from "./pack-selectors.js";
+import { drawDistinct, drawIntegerInclusive } from "./shuffle.js";
 import type {
 	ActiveComplication,
-	AiBudget,
 	AiId,
 	AiPersona,
-	ComplicationSchedule,
 	ContentPack,
 	ConversationEntry,
 	GameState,
-	GridPosition,
 	ObjectiveType,
 	PersonaSpatialState,
-	ToolName,
 	WorldEntity,
 } from "./types";
 
@@ -35,10 +32,6 @@ export const FAREWELL_LINE = (name: string): string =>
 
 const DEFAULT_BUDGET_PER_AI_USD = 0.5;
 
-function drawInitialComplicationCountdown(rng: () => number): number {
-	return 1 + Math.floor(rng() * 5);
-}
-
 export function startGame(
 	personas: Record<AiId, AiPersona>,
 	contentPack: ContentPack,
@@ -52,24 +45,6 @@ export function startGame(
 	const budgetPerAi = opts.budgetPerAi ?? DEFAULT_BUDGET_PER_AI_USD;
 	const aiIds = Object.keys(personas);
 
-	const budgets: Record<AiId, AiBudget> = {};
-	for (const aiId of aiIds) {
-		budgets[aiId] = { remaining: budgetPerAi, total: budgetPerAi };
-	}
-
-	const conversationLogs: Record<AiId, ConversationEntry[]> = {};
-	for (const aiId of aiIds) {
-		conversationLogs[aiId] = [];
-	}
-
-	const worldEntities = structuredClone([
-		...carryPairs(contentPack).flatMap((pair) => [pair.object, pair.space]),
-		...boundSpaces(contentPack),
-		...interestingObjects(contentPack),
-		...standaloneObjectives(contentPack),
-		...obstacles(contentPack),
-	]);
-
 	const personaSpatial: Record<AiId, PersonaSpatialState> =
 		contentPack.aiStarts && Object.keys(contentPack.aiStarts).length > 0
 			? structuredClone(contentPack.aiStarts)
@@ -80,12 +55,6 @@ export function startGame(
 			? buildObjectiveRecords(opts.objectiveTypes, contentPack)
 			: [];
 
-	const complicationSchedule: ComplicationSchedule = {
-		countdown: drawInitialComplicationCountdown(rng),
-		settingShiftFired: false,
-	};
-	const activeComplications: ActiveComplication[] = [];
-
 	return {
 		personas,
 		contentPack,
@@ -94,13 +63,18 @@ export function startGame(
 		weather: contentPack.weather,
 		timeOfDay: contentPack.timeOfDay,
 		round: 0,
-		world: { entities: worldEntities },
-		budgets,
-		conversationLogs,
+		world: { entities: structuredClone(placeableEntities(contentPack)) },
+		budgets: Object.fromEntries(
+			aiIds.map((id) => [id, { remaining: budgetPerAi, total: budgetPerAi }]),
+		),
+		conversationLogs: Object.fromEntries(aiIds.map((id) => [id, []])),
 		exhausted: new Set(),
 		personaSpatial,
-		complicationSchedule,
-		activeComplications,
+		complicationSchedule: {
+			countdown: drawIntegerInclusive(rng, 1, 5),
+			settingShiftFired: false,
+		},
+		activeComplications: [],
 		contentPacksA: [],
 		contentPacksB: [],
 		activePackId: "A",
@@ -108,60 +82,46 @@ export function startGame(
 	};
 }
 
+function placeableEntities(pack: ContentPack): WorldEntity[] {
+	return [
+		...carryPairs(pack).flatMap((pair) => [pair.object, pair.space]),
+		...boundSpaces(pack),
+		...interestingObjects(pack),
+		...standaloneObjectives(pack),
+		...obstacles(pack),
+	];
+}
+
 function drawSpatialPlacements(
 	rng: () => number,
-	aiIds: string[],
+	aiIds: AiId[],
 ): Record<AiId, PersonaSpatialState> {
-	const cells: GridPosition[] = [];
-	for (let r = 0; r < GRID_ROWS; r++) {
-		for (let c = 0; c < GRID_COLS; c++) {
-			cells.push({ row: r, col: c });
-		}
-	}
-
-	const result: Record<AiId, PersonaSpatialState> = {};
-	for (let i = 0; i < aiIds.length; i++) {
-		const j = i + Math.floor(rng() * (cells.length - i));
-		// biome-ignore lint/style/noNonNullAssertion: bounded index into non-empty array
-		const tmp = cells[i]!;
-		// biome-ignore lint/style/noNonNullAssertion: bounded index into non-empty array
-		cells[i] = cells[j]!;
-		cells[j] = tmp;
-
-		// biome-ignore lint/style/noNonNullAssertion: bounded index into non-empty array
-		result[aiIds[i]!] = { position: cells[i]! };
-	}
-	return result;
+	const allCells = Array.from({ length: TOTAL_CELLS }, (_, i) =>
+		cellAtIndex(i),
+	);
+	return Object.fromEntries(
+		drawDistinct(rng, allCells, aiIds.length).map((position, i) => [
+			aiIds[i] as AiId,
+			{ position },
+		]),
+	);
 }
 
 function reprojectEntitiesOnto(
 	entities: WorldEntity[],
 	bPack: ContentPack,
 ): WorldEntity[] {
-	const byId = new Map<string, WorldEntity>();
-	for (const pair of carryPairs(bPack)) {
-		byId.set(pair.object.id, pair.object);
-		byId.set(pair.space.id, pair.space);
-	}
-	for (const space of boundSpaces(bPack)) byId.set(space.id, space);
-	for (const obj of interestingObjects(bPack)) byId.set(obj.id, obj);
-	for (const obj of standaloneObjectives(bPack)) byId.set(obj.id, obj);
-	for (const obs of obstacles(bPack)) byId.set(obs.id, obs);
-
+	const byId = new Map(placeableEntities(bPack).map((e) => [e.id, e]));
 	return entities.map((entity) => {
 		const bEntity = byId.get(entity.id);
 		if (!bEntity) return entity;
-		const reprojected: WorldEntity = {
+		const { holder, satisfactionState, useAvailable } = entity;
+		return {
 			...bEntity,
-			holder: entity.holder,
+			holder,
+			...(satisfactionState !== undefined ? { satisfactionState } : {}),
+			...(useAvailable !== undefined ? { useAvailable } : {}),
 		};
-		if (entity.satisfactionState !== undefined) {
-			reprojected.satisfactionState = entity.satisfactionState;
-		}
-		if (entity.useAvailable !== undefined) {
-			reprojected.useAvailable = entity.useAvailable;
-		}
-		return reprojected;
 	});
 }
 
@@ -248,14 +208,12 @@ export function appendMessage(
 			toolArgumentsJson: sentViaMessageTool.toolArgumentsJson,
 		}),
 	};
-	const logs = { ...game.conversationLogs };
-	if (isDaemonSender(from)) {
-		logs[from] = [...(logs[from] ?? []), entry];
-	}
+	let state = game;
+	if (isDaemonSender(from)) state = appendLogEntry(state, from, entry);
 	if (isDistinctDaemonRecipient(to, from)) {
-		logs[to] = [...(logs[to] ?? []), entry];
+		state = appendLogEntry(state, to, entry);
 	}
-	return { ...game, conversationLogs: logs };
+	return state;
 }
 
 export function appendLogEntry(
@@ -273,16 +231,10 @@ export function appendLogEntry(
 }
 
 export function appendBroadcast(game: GameState, content: string): GameState {
-	const entry: ConversationEntry = {
-		kind: "broadcast",
-		round: game.round,
-		content,
-	};
-	const logs = { ...game.conversationLogs };
-	for (const aiId of Object.keys(logs)) {
-		logs[aiId] = [...(logs[aiId] ?? []), entry];
-	}
-	return { ...game, conversationLogs: logs };
+	return Object.keys(game.conversationLogs).reduce(
+		(state, aiId) => appendPrivateSystemNotice(state, aiId, content),
+		game,
+	);
 }
 
 export const NEW_ROOM_BROADCAST = "The sysadmin has created a new room.";
@@ -290,13 +242,13 @@ export const NEW_ROOM_BROADCAST = "The sysadmin has created a new room.";
 function latestLoggedRound(
 	conversationLogs: GameState["conversationLogs"],
 ): number {
-	let latest = -1;
-	for (const log of Object.values(conversationLogs)) {
-		for (const entry of log) {
-			if (entry.round > latest) latest = entry.round;
-		}
-	}
-	return latest;
+	const rounds = Object.values(conversationLogs).flatMap((log) =>
+		log.map((entry) => entry.round),
+	);
+	return rounds.reduce(
+		(latest, round) => (round > latest ? round : latest),
+		-1,
+	);
 }
 
 function fileUnplayedEntriesUnderLastPlayedRound(
@@ -379,15 +331,4 @@ export function partitionExpired<K extends ActiveComplication["kind"]>(
 	}
 	if (expired.length === 0) return { game, expired };
 	return { game: { ...game, activeComplications: kept }, expired };
-}
-
-export function resolveToolDisables(game: GameState): {
-	game: GameState;
-	resolved: Array<{ target: AiId; tool: ToolName }>;
-} {
-	const { game: nextGame, expired } = partitionExpired(game, "tool_disable");
-	return {
-		game: nextGame,
-		resolved: expired.map(({ target, tool }) => ({ target, tool })),
-	};
 }

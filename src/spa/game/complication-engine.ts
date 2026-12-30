@@ -1,4 +1,5 @@
 import { WEATHER_POOL } from "../../content/pools.js";
+import { disabledToolsFor, obstaclePositions } from "./available-tools.js";
 import {
 	applyDirection,
 	CARDINAL_DIRECTIONS,
@@ -13,6 +14,7 @@ import {
 	setWeather,
 	shiftToBPack,
 } from "./engine.js";
+import { drawIntegerInclusive, pickFrom } from "./shuffle.js";
 import {
 	type ActiveComplication,
 	type AiId,
@@ -33,14 +35,6 @@ const DISABLABLE_TOOLS: ToolName[] = [
 	"message",
 ];
 
-function drawIntegerInclusive(
-	rng: () => number,
-	min: number,
-	max: number,
-): number {
-	return min + Math.floor(rng() * (max - min + 1));
-}
-
 function drawComplicationDuration(rng: () => number): number {
 	return drawIntegerInclusive(rng, 3, 5);
 }
@@ -49,35 +43,22 @@ function drawNextCountdown(rng: () => number): number {
 	return drawIntegerInclusive(rng, 5, 15);
 }
 
-function occupiedCellKeys(
+function occupiedCells(
 	world: WorldState,
 	personaSpatial: GameState["personaSpatial"],
 ): Set<number> {
-	const occupied = new Set<number>();
-	for (const entity of world.entities) {
-		if (isGridPosition(entity.holder)) occupied.add(cellIndex(entity.holder));
-	}
-	for (const spatial of Object.values(personaSpatial)) {
-		occupied.add(cellIndex(spatial.position));
-	}
-	return occupied;
+	const entityCells = world.entities
+		.map((e) => e.holder)
+		.filter(isGridPosition);
+	const daemonCells = Object.values(personaSpatial).map((s) => s.position);
+	return new Set([...entityCells, ...daemonCells].map(cellIndex));
 }
 
 function drawNewWeather(current: string, rng: () => number): string {
-	const candidates = WEATHER_POOL.filter((w) => w !== current);
-	const idx = Math.floor(rng() * candidates.length);
-	// biome-ignore lint/style/noNonNullAssertion: candidates is non-empty (WEATHER_POOL has 12 entries)
-	return candidates[idx]!;
-}
-
-function obstacleCellIndices(world: WorldState): Set<number> {
-	const cells = new Set<number>();
-	for (const entity of world.entities) {
-		if (entity.kind === "obstacle" && isGridPosition(entity.holder)) {
-			cells.add(cellIndex(entity.holder));
-		}
-	}
-	return cells;
+	return pickFrom(
+		rng,
+		WEATHER_POOL.filter((w) => w !== current),
+	);
 }
 
 function shiftKeepsEveryOpenCellReachable(
@@ -91,18 +72,20 @@ function shiftKeepsEveryOpenCellReachable(
 	return everyOpenCellReachable([fromCell], blockedAfterShift);
 }
 
-function validObstacleShiftTuples(
-	world: WorldState,
-	personaSpatial: GameState["personaSpatial"],
-): Array<{ obstacleId: string; fromCell: GridPosition; toCell: GridPosition }> {
-	const occupied = occupiedCellKeys(world, personaSpatial);
-	const obstacleCells = obstacleCellIndices(world);
+type ObstacleShift = Omit<
+	Extract<ComplicationVariant, { kind: "obstacle_shift" }>,
+	"kind"
+>;
 
-	const tuples: Array<{
-		obstacleId: string;
-		fromCell: GridPosition;
-		toCell: GridPosition;
-	}> = [];
+function validObstacleShifts({
+	world,
+	personaSpatial,
+}: GameState): ObstacleShift[] {
+	const occupied = occupiedCells(world, personaSpatial);
+	const obstacleCells = new Set(
+		obstaclePositions(world.entities).map(cellIndex),
+	);
+	const shifts: ObstacleShift[] = [];
 
 	for (const entity of world.entities) {
 		if (entity.kind !== "obstacle") continue;
@@ -114,157 +97,101 @@ function validObstacleShiftTuples(
 			if (!inBounds(toCell) || occupied.has(cellIndex(toCell))) continue;
 			if (!shiftKeepsEveryOpenCellReachable(obstacleCells, fromCell, toCell))
 				continue;
-			tuples.push({ obstacleId: entity.id, fromCell, toCell });
+			shifts.push({ obstacleId: entity.id, fromCell, toCell });
 		}
 	}
 
-	return tuples;
+	return shifts;
 }
 
-function activeDaemonIds(phase: GameState): AiId[] {
-	return Object.keys(phase.personaSpatial).filter(
-		(aiId) => !phase.exhausted.has(aiId),
+function activeDaemonIds(game: GameState): AiId[] {
+	return Object.keys(game.personaSpatial).filter(
+		(aiId) => !game.exhausted.has(aiId),
 	);
 }
 
 function drawTargetAndDuration(
-	targets: readonly AiId[],
+	game: GameState,
 	rng: () => number,
 ): { target: AiId; duration: number } {
-	const target = targets[Math.floor(rng() * targets.length)] as AiId;
-	const duration = drawComplicationDuration(rng);
-	return { target, duration };
+	const target = pickFrom(rng, activeDaemonIds(game));
+	return { target, duration: drawComplicationDuration(rng) };
 }
 
-function availableComplicationTypes(
-	phase: GameState,
-	excludeToolDisable = false,
-): string[] {
-	const { complicationSchedule, world, personaSpatial } = phase;
-	const hasActiveTarget = activeDaemonIds(phase).length > 0;
-	const pool: string[] = ["weather_change"];
+type ComplicationKind = ComplicationVariant["kind"];
 
-	if (hasActiveTarget) {
-		pool.push("sysadmin_directive");
-	}
+const DRAW_POOL_ORDER: readonly ComplicationKind[] = [
+	"weather_change",
+	"sysadmin_directive",
+	"tool_disable",
+	"obstacle_shift",
+	"chat_lockout",
+	"setting_shift",
+];
 
-	if (hasActiveTarget && !excludeToolDisable) {
-		pool.push("tool_disable");
-	}
-
-	if (validObstacleShiftTuples(world, personaSpatial).length > 0) {
-		pool.push("obstacle_shift");
-	}
-
-	if (hasActiveTarget) {
-		pool.push("chat_lockout");
-	}
-
-	if (!complicationSchedule.settingShiftFired && phase.contentPacksB[0]) {
-		pool.push("setting_shift");
-	}
-
-	return pool;
+function drawPool(game: GameState): ComplicationKind[] {
+	const hasActiveTarget = activeDaemonIds(game).length > 0;
+	const available: Record<ComplicationKind, boolean> = {
+		weather_change: true,
+		sysadmin_directive: hasActiveTarget,
+		tool_disable: hasActiveTarget,
+		obstacle_shift: validObstacleShifts(game).length > 0,
+		chat_lockout: hasActiveTarget,
+		setting_shift:
+			!game.complicationSchedule.settingShiftFired &&
+			Boolean(game.contentPacksB[0]),
+	};
+	return DRAW_POOL_ORDER.filter((kind) => available[kind]);
 }
 
-function pickFrom<T>(items: readonly T[], rng: () => number): T {
-	// biome-ignore lint/style/noNonNullAssertion: bounded index into a non-empty list
-	return items[Math.floor(rng() * items.length)]!;
+function enabledDaemonTools(
+	game: GameState,
+): Array<{ target: AiId; tool: ToolName }> {
+	return activeDaemonIds(game).flatMap((target) => {
+		const disabled = disabledToolsFor(game.activeComplications, target);
+		return DISABLABLE_TOOLS.filter((tool) => !disabled.has(tool)).map(
+			(tool) => ({ target, tool }),
+		);
+	});
 }
 
 function drawComplication(
-	phase: GameState,
+	game: GameState,
 	rng: () => number,
 ): ComplicationVariant {
-	const kind = pickFrom(availableComplicationTypes(phase), rng);
-
-	if (kind !== "tool_disable") {
-		return buildSimpleComplication(kind, phase, rng);
+	const pool = drawPool(game);
+	let kind = pickFrom(rng, pool);
+	const everyToolAlreadyDisabled = enabledDaemonTools(game).length === 0;
+	if (kind === "tool_disable" && everyToolAlreadyDisabled) {
+		kind = pickFrom(
+			rng,
+			pool.filter((k) => k !== "tool_disable"),
+		);
 	}
-
-	const aiIds = activeDaemonIds(phase);
-	const existingDisables = new Set<string>(
-		phase.activeComplications
-			.filter(
-				(c): c is Extract<ActiveComplication, { kind: "tool_disable" }> =>
-					c.kind === "tool_disable",
-			)
-			.map((c) => `${c.target}:${c.tool}`),
-	);
-
-	const validPairs: Array<{ target: AiId; tool: ToolName }> = [];
-	for (const aiId of aiIds) {
-		for (const tool of DISABLABLE_TOOLS) {
-			if (!existingDisables.has(`${aiId}:${tool}`)) {
-				validPairs.push({ target: aiId as AiId, tool });
-			}
-		}
-	}
-
-	const everyToolAlreadyDisabled = validPairs.length === 0;
-	if (everyToolAlreadyDisabled) {
-		const fallbackKind = pickFrom(availableComplicationTypes(phase, true), rng);
-		return buildSimpleComplication(fallbackKind, phase, rng);
-	}
-
-	const pair = pickFrom(validPairs, rng);
-	const duration = drawComplicationDuration(rng);
-	return {
-		kind: "tool_disable",
-		target: pair.target,
-		tool: pair.tool,
-		duration,
-	};
+	return buildComplication(kind, game, rng);
 }
 
-function buildSimpleComplication(
-	kind: string,
-	phase: GameState,
+function buildComplication(
+	kind: ComplicationKind,
+	game: GameState,
 	rng: () => number,
 ): ComplicationVariant {
 	switch (kind) {
 		case "weather_change":
-			return {
-				kind: "weather_change",
-				weather: drawNewWeather(phase.weather, rng),
-			};
-
+			return { kind, weather: drawNewWeather(game.weather, rng) };
 		case "sysadmin_directive":
-			return {
-				kind: "sysadmin_directive",
-				...drawTargetAndDuration(activeDaemonIds(phase), rng),
-			};
-
-		case "obstacle_shift": {
-			const tuples = validObstacleShiftTuples(
-				phase.world,
-				phase.personaSpatial,
-			);
-			const tupleIdx = Math.floor(rng() * tuples.length);
-			// biome-ignore lint/style/noNonNullAssertion: bounded
-			const tuple = tuples[tupleIdx]!;
-			return {
-				kind: "obstacle_shift",
-				obstacleId: tuple.obstacleId,
-				fromCell: tuple.fromCell,
-				toCell: tuple.toCell,
-			};
-		}
-
 		case "chat_lockout":
+			return { kind, ...drawTargetAndDuration(game, rng) };
+		case "tool_disable":
 			return {
-				kind: "chat_lockout",
-				...drawTargetAndDuration(activeDaemonIds(phase), rng),
+				kind,
+				...pickFrom(rng, enabledDaemonTools(game)),
+				duration: drawComplicationDuration(rng),
 			};
-
+		case "obstacle_shift":
+			return { kind, ...pickFrom(rng, validObstacleShifts(game)) };
 		case "setting_shift":
-			return { kind: "setting_shift" };
-
-		default:
-			return {
-				kind: "weather_change",
-				weather: drawNewWeather(phase.weather, rng),
-			};
+			return { kind };
 	}
 }
 
@@ -272,14 +199,8 @@ export function tickComplication(
 	game: GameState,
 	rng: () => number,
 ): ComplicationResult | null {
-	const roundsUntilNextComplication = game.complicationSchedule.countdown;
-
-	if (roundsUntilNextComplication > 1) {
-		return null;
-	}
-
-	const fired = drawComplication(game, rng);
-	return { fired };
+	if (game.complicationSchedule.countdown > 1) return null;
+	return { fired: drawComplication(game, rng) };
 }
 
 export function decrementComplicationCountdown(game: GameState): GameState {
@@ -292,8 +213,8 @@ export function decrementComplicationCountdown(game: GameState): GameState {
 	};
 }
 
-export function isPlayerChatLockedOut(phase: GameState, aiId: AiId): boolean {
-	return phase.activeComplications.some(
+export function isPlayerChatLockedOut(game: GameState, aiId: AiId): boolean {
+	return game.activeComplications.some(
 		(c) => c.kind === "chat_lockout" && c.target === aiId,
 	);
 }
@@ -306,65 +227,60 @@ export function resolveExpiredChatLockouts(game: GameState): {
 	return { nextState, resolvedAiIds: expired.map((c) => c.target) };
 }
 
-export function resolveExpiredDirectives(game: GameState): {
-	nextState: GameState;
-	resolved: Array<{ target: AiId; directive: string }>;
-} {
-	const { game: nextState, expired } = partitionExpired(
-		game,
-		"sysadmin_directive",
-	);
-	return {
-		nextState,
-		resolved: expired.map(({ target, directive }) => ({ target, directive })),
-	};
+function trackedComplication(
+	fired: ComplicationVariant,
+	round: number,
+): ActiveComplication[] {
+	switch (fired.kind) {
+		case "sysadmin_directive":
+			return [
+				{
+					kind: fired.kind,
+					target: fired.target,
+					directive: PENDING_DIRECTIVE_TEXT,
+					resolveAtRound: round + fired.duration,
+				},
+			];
+		case "tool_disable":
+			return [
+				{
+					kind: fired.kind,
+					target: fired.target,
+					tool: fired.tool,
+					resolveAtRound: round + fired.duration,
+				},
+			];
+		case "chat_lockout":
+			return [
+				{
+					kind: fired.kind,
+					target: fired.target,
+					resolveAtRound: round + fired.duration,
+				},
+			];
+		default:
+			return [];
+	}
 }
 
 export function applyComplicationResult(
 	game: GameState,
-	result: ComplicationResult,
+	{ fired }: ComplicationResult,
 	rng: () => number,
 ): GameState {
-	const newCountdown = drawNextCountdown(rng);
-	const { fired } = result;
-
-	const settingShiftFired =
-		game.complicationSchedule.settingShiftFired ||
-		fired.kind === "setting_shift";
-
-	const complicationSchedule = {
-		...game.complicationSchedule,
-		countdown: newCountdown,
-		settingShiftFired,
-	};
-
-	const activeComplications = [...game.activeComplications];
-	if (fired.kind === "sysadmin_directive") {
-		activeComplications.push({
-			kind: "sysadmin_directive",
-			target: fired.target,
-			directive: PENDING_DIRECTIVE_TEXT,
-			resolveAtRound: game.round + fired.duration,
-		});
-	} else if (fired.kind === "tool_disable") {
-		activeComplications.push({
-			kind: "tool_disable",
-			target: fired.target,
-			tool: fired.tool,
-			resolveAtRound: game.round + fired.duration,
-		});
-	} else if (fired.kind === "chat_lockout") {
-		activeComplications.push({
-			kind: "chat_lockout",
-			target: fired.target,
-			resolveAtRound: game.round + fired.duration,
-		});
-	}
-
 	let state: GameState = {
 		...game,
-		complicationSchedule,
-		activeComplications,
+		complicationSchedule: {
+			...game.complicationSchedule,
+			countdown: drawNextCountdown(rng),
+			settingShiftFired:
+				game.complicationSchedule.settingShiftFired ||
+				fired.kind === "setting_shift",
+		},
+		activeComplications: [
+			...game.activeComplications,
+			...trackedComplication(fired, game.round),
+		],
 	};
 
 	if (fired.kind === "setting_shift") {

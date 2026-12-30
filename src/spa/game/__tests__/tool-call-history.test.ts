@@ -43,8 +43,7 @@ describe("appendMessage with tool call data", () => {
 		let game = makeGame();
 		game = appendMessage(game, "red", "blue", "Hello");
 
-		// biome-ignore lint/style/noNonNullAssertion: test guarantees red log exists
-		const redLog = game.conversationLogs.red!;
+		const redLog = game.conversationLogs.red ?? [];
 		expect(redLog).toHaveLength(1);
 		expect((redLog[0] as { toolCallId?: string }).toolCallId).toBeUndefined();
 	});

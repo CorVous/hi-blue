@@ -7,7 +7,13 @@ import { BrowserContentPackProvider } from "./content-pack-provider.js";
 import { GameSession } from "./game-session.js";
 import type { LlmSynthesisProvider } from "./llm-synthesis-provider.js";
 import { BrowserSynthesisProvider } from "./llm-synthesis-provider.js";
-import type { AiId, AiPersona, ContentPack, ObjectiveType } from "./types.js";
+import {
+	type AiId,
+	type AiPersona,
+	type ContentPack,
+	emptyContentPack,
+	type ObjectiveType,
+} from "./types.js";
 
 export interface NewGameAssets {
 	personas: Record<AiId, AiPersona>;
@@ -16,7 +22,7 @@ export interface NewGameAssets {
 	objectiveTypes?: ObjectiveType[];
 }
 
-export interface GeneratedContentPacks {
+interface GeneratedContentPacks {
 	packsA: ContentPack[];
 	packsB: ContentPack[];
 	objectiveTypes: ObjectiveType[];
@@ -36,10 +42,6 @@ export interface BootstrapOpts {
 	engagementClauses?: boolean;
 	actionProfiles?: boolean;
 	signal?: AbortSignal;
-}
-
-function signalOpt(signal: AbortSignal | undefined): { signal?: AbortSignal } {
-	return signal !== undefined ? { signal } : {};
 }
 
 async function generateContentPacks(
@@ -62,27 +64,23 @@ function suppressUnhandledRejection(promise: Promise<unknown>): void {
 }
 
 export function generateNewGameAssetsSplit(
-	opts?: BootstrapOpts,
+	opts: BootstrapOpts = {},
 ): SplitNewGameAssets {
-	const fallbackRng = opts?.rng ?? Math.random;
-	const personasRng = opts?.personasRng ?? fallbackRng;
-	const contentPackRng = opts?.contentPackRng ?? fallbackRng;
-	const synth =
-		opts?.synthesis ?? new BrowserSynthesisProvider(signalOpt(opts?.signal));
+	const { signal, rng = Math.random } = opts;
+	const synth = opts.synthesis ?? new BrowserSynthesisProvider({ signal });
 	const packLLM =
-		opts?.packProvider ??
-		new BrowserContentPackProvider(signalOpt(opts?.signal));
+		opts.packProvider ?? new BrowserContentPackProvider({ signal });
 
-	const personasPromise = generatePersonas(personasRng, synth, {
-		engagementClauses: opts?.engagementClauses ?? false,
-		actionProfiles: opts?.actionProfiles ?? true,
-	}) as Promise<Record<AiId, AiPersona>>;
+	const personasPromise = generatePersonas(opts.personasRng ?? rng, synth, {
+		engagementClauses: opts.engagementClauses ?? false,
+		actionProfiles: opts.actionProfiles ?? true,
+	});
 	suppressUnhandledRejection(personasPromise);
 	const aiIdsPromise = personasPromise.then((p) => Object.keys(p));
 	suppressUnhandledRejection(aiIdsPromise);
 
 	const contentPacksPromise = generateContentPacks(
-		contentPackRng,
+		opts.contentPackRng ?? rng,
 		packLLM,
 		aiIdsPromise,
 	);
@@ -95,11 +93,10 @@ export function generateContentPacksOnlySplit(
 	personas: Record<AiId, AiPersona>,
 	opts?: { signal?: AbortSignal },
 ): SplitNewGameAssets {
-	const packLLM = new BrowserContentPackProvider(signalOpt(opts?.signal));
 	const contentPacksPromise = generateContentPacks(
 		Math.random,
-		packLLM,
-		Promise.resolve(Object.keys(personas)),
+		new BrowserContentPackProvider({ signal: opts?.signal }),
+		Object.keys(personas),
 	);
 	suppressUnhandledRejection(contentPacksPromise);
 
@@ -108,14 +105,14 @@ export function generateContentPacksOnlySplit(
 
 export const BOOTSTRAP_LOADING_TIMEOUT_MS = 300_000;
 
-export class NewRoomTimeoutError extends Error {
+class NewRoomTimeoutError extends Error {
 	constructor() {
 		super("content-pack generation timed out");
 		this.name = "NewRoomTimeoutError";
 	}
 }
 
-export interface SameDaemonsOpts {
+interface SameDaemonsOpts {
 	rng?: () => number;
 	signal?: AbortSignal;
 	timeoutMs?: number;
@@ -190,15 +187,7 @@ export function buildSessionFromAssets(
 	opts?: { rng?: () => number },
 ): GameSession {
 	return new GameSession(
-		assets.contentPacksA[0] ??
-			assets.contentPacksB[0] ?? {
-				setting: "",
-				weather: "",
-				timeOfDay: "",
-				entities: [],
-				wallName: "",
-				aiStarts: {},
-			},
+		assets.contentPacksA[0] ?? assets.contentPacksB[0] ?? emptyContentPack(),
 		assets.personas,
 		assets.contentPacksA,
 		assets.contentPacksB,

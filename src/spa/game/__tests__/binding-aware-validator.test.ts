@@ -263,7 +263,7 @@ describe("validateBoundDualContentPack (same pack as A and B) — use-cue rules"
 			"space",
 			"A convergence point where you can press the button.",
 		],
-	] as const)("%s examineDescription with use-cue = warning, not error", (_label, makePack, makeBindingSchedule, part, examineDescription) => {
+	] as const)("%s examineDescription with use-cue is accepted", (_label, makePack, makeBindingSchedule, part, examineDescription) => {
 		const response = makePack();
 		bindingPart(response, part).examineDescription = examineDescription;
 		expect(validateAsBothPacks(response, makeBindingSchedule()).ok).toBe(true);

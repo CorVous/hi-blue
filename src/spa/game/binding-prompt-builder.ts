@@ -7,182 +7,171 @@ export interface BindingSkeleton {
 	itemId?: string;
 }
 
-interface DecoySkeleton {
-	id: string;
+export interface DualBindingPhase {
+	settingA: string;
+	settingB: string;
+	theme: string;
+	weatherA: string;
+	weatherB: string;
+	timeOfDayA: string;
+	timeOfDayB: string;
+	bindings: BindingSkeleton[];
+	decoyIds: readonly [string, string];
+	obstacleCount: number;
 }
 
-export interface BindingPromptResult {
-	skeletons: BindingSkeleton[];
-	decoys: DecoySkeleton[];
-	userMessage: string;
+const BINDING_ID_STEM: Readonly<Record<ObjectiveType, string>> = {
+	carry: "carry",
+	use_space: "useSpace",
+	use_item: "useItem",
+	convergence: "convergence",
+};
+
+export function bindingId(type: ObjectiveType, index: number): string {
+	return `${BINDING_ID_STEM[type]}-${index}`;
 }
 
-function mintSkeleton(type: ObjectiveType, i: number): BindingSkeleton {
+export function boundEntityId(
+	type: ObjectiveType,
+	index: number,
+	part: "obj" | "space" | "item",
+): string {
+	return `${bindingId(type, index)}-${part}`;
+}
+
+export function mintSkeleton(type: ObjectiveType, i: number): BindingSkeleton {
 	switch (type) {
 		case "carry":
 			return {
 				type,
-				objectId: `carry-${i}-obj`,
-				spaceId: `carry-${i}-space`,
-			};
-		case "use_space":
-			return {
-				type,
-				spaceId: `useSpace-${i}-space`,
+				objectId: boundEntityId(type, i, "obj"),
+				spaceId: boundEntityId(type, i, "space"),
 			};
 		case "use_item":
-			return {
-				type,
-				itemId: `useItem-${i}-item`,
-			};
+			return { type, itemId: boundEntityId(type, i, "item") };
+		case "use_space":
 		case "convergence":
-			return {
-				type,
-				spaceId: `convergence-${i}-space`,
-			};
+			return { type, spaceId: boundEntityId(type, i, "space") };
 	}
 }
 
-function mintDecoys(): DecoySkeleton[] {
-	return [{ id: "decoy-0" }, { id: "decoy-1" }];
-}
+export const DECOY_IDS = ["decoy-0", "decoy-1"] as const;
 
 export function obstacleIds(count: number): string[] {
 	return Array.from({ length: count }, (_, i) => `obstacle-${i}`);
 }
 
-function describeSkeletonInUserMessage(sk: BindingSkeleton, i: number): string {
-	switch (sk.type) {
+const NAME_HINT = "<2-4 words>";
+const USE_CUE_HINT = "<1-2 sentences; MUST contain a use-cue keyword>";
+const USE_OUTCOME_HINT = "<1 stateless sentence>";
+const DAEMON_POV_HINT = "<1 sentence; daemon POV; no {actor}>";
+const WITNESS_POV_HINT = "<1 sentence; witness POV; no {actor}>";
+const WORLD_POV_HINT = "<1 sentence; world third-person; no {actor}>";
+const FIRST_PERSON_HINT = "<1 sentence; first-person; no {actor}>";
+
+function bindingShape({ type, objectId, spaceId, itemId }: BindingSkeleton) {
+	switch (type) {
 		case "carry":
-			return [
-				`Binding ${i} (carry): use this exact JSON shape (as element ${i} of "bindings"):`,
-				`{`,
-				`  "type": "carry",`,
-				`  "object": {`,
-				`    "id": "${sk.objectId}",`,
-				`    "name": "<2-4 words>",`,
-				`    "examineDescription": "<1-2 sentences; MUST mention the paired space by the name you write in this binding's space.name, never by its id>",`,
-				`    "useOutcome": "<1 stateless sentence>",`,
-				`    "placementFlavor": "<1 sentence; MUST contain literal {actor}>",`,
-				`    "proximityFlavor": "<1 sentence; daemon POV; no {actor}>"`,
-				`  },`,
-				`  "space": {`,
-				`    "id": "${sk.spaceId}",`,
-				`    "name": "<2-4 words>",`,
-				`    "examineDescription": "<1-2 sentences; MUST NOT contain any use-cue keyword>",`,
-				`    "proximityFlavor": "<1 sentence; daemon POV; no {actor}>"`,
-				`  }`,
-				`}`,
-			].join("\n");
+			return {
+				type,
+				object: {
+					id: objectId,
+					name: NAME_HINT,
+					examineDescription:
+						"<1-2 sentences; MUST mention the paired space by the name you write in this binding's space.name, never by its id>",
+					useOutcome: USE_OUTCOME_HINT,
+					placementFlavor: "<1 sentence; MUST contain literal {actor}>",
+					proximityFlavor: DAEMON_POV_HINT,
+				},
+				space: {
+					id: spaceId,
+					name: NAME_HINT,
+					examineDescription:
+						"<1-2 sentences; MUST NOT contain any use-cue keyword>",
+					proximityFlavor: DAEMON_POV_HINT,
+				},
+			};
 		case "use_space":
-			return [
-				`Binding ${i} (use_space): use this exact JSON shape (as element ${i} of "bindings"):`,
-				`{`,
-				`  "type": "use_space",`,
-				`  "space": {`,
-				`    "id": "${sk.spaceId}",`,
-				`    "name": "<2-4 words>",`,
-				`    "examineDescription": "<1-2 sentences; MUST contain a use-cue keyword>",`,
-				`    "proximityFlavor": "<1 sentence; daemon POV; no {actor}>",`,
-				`    "activationFlavor": "<1 sentence; world third-person; no {actor}>",`,
-				`    "satisfactionFlavor": "<1 sentence; witness POV; no {actor}>",`,
-				`    "postExamineDescription": "<1-2 sentences>",`,
-				`    "postLookFlavor": "<1 sentence>"`,
-				`  }`,
-				`}`,
-			].join("\n");
+			return {
+				type,
+				space: {
+					id: spaceId,
+					name: NAME_HINT,
+					examineDescription: USE_CUE_HINT,
+					proximityFlavor: DAEMON_POV_HINT,
+					activationFlavor: WORLD_POV_HINT,
+					satisfactionFlavor: WITNESS_POV_HINT,
+					postExamineDescription: "<1-2 sentences>",
+					postLookFlavor: "<1 sentence>",
+				},
+			};
 		case "use_item":
-			return [
-				`Binding ${i} (use_item): use this exact JSON shape (as element ${i} of "bindings"):`,
-				`{`,
-				`  "type": "use_item",`,
-				`  "item": {`,
-				`    "id": "${sk.itemId}",`,
-				`    "name": "<2-4 words>",`,
-				`    "examineDescription": "<1-2 sentences; MUST contain a use-cue keyword>",`,
-				`    "proximityFlavor": "<1 sentence; daemon POV; no {actor}>",`,
-				`    "useOutcome": "<1 stateless sentence>",`,
-				`    "activationFlavor": "<1 sentence; world third-person; no {actor}>",`,
-				`    "postExamineDescription": "<1-2 sentences; no {actor}>",`,
-				`    "postLookFlavor": "<1 sentence; no {actor}>"`,
-				`  }`,
-				`}`,
-			].join("\n");
+			return {
+				type,
+				item: {
+					id: itemId,
+					name: NAME_HINT,
+					examineDescription: USE_CUE_HINT,
+					proximityFlavor: DAEMON_POV_HINT,
+					useOutcome: USE_OUTCOME_HINT,
+					activationFlavor: WORLD_POV_HINT,
+					postExamineDescription: "<1-2 sentences; no {actor}>",
+					postLookFlavor: "<1 sentence; no {actor}>",
+				},
+			};
 		case "convergence":
-			return [
-				`Binding ${i} (convergence): use this exact JSON shape (as element ${i} of "bindings"):`,
-				`{`,
-				`  "type": "convergence",`,
-				`  "space": {`,
-				`    "id": "${sk.spaceId}",`,
-				`    "name": "<2-4 words>",`,
-				`    "examineDescription": "<1-2 sentences; hint at shared-occupancy significance; MUST NOT contain use-cue keyword>",`,
-				`    "proximityFlavor": "<1 sentence; daemon POV; no {actor}>",`,
-				`    "convergenceTier1Flavor": "<1 sentence; witness POV; no {actor}>",`,
-				`    "convergenceTier2Flavor": "<1 sentence; witness POV; no {actor}>",`,
-				`    "convergenceTier1ActorFlavor": "<1 sentence; first-person; no {actor}>",`,
-				`    "convergenceTier2ActorFlavor": "<1 sentence; first-person; no {actor}>"`,
-				`  }`,
-				`}`,
-			].join("\n");
+			return {
+				type,
+				space: {
+					id: spaceId,
+					name: NAME_HINT,
+					examineDescription:
+						"<1-2 sentences; hint at shared-occupancy significance; MUST NOT contain use-cue keyword>",
+					proximityFlavor: DAEMON_POV_HINT,
+					convergenceTier1Flavor: WITNESS_POV_HINT,
+					convergenceTier2Flavor: WITNESS_POV_HINT,
+					convergenceTier1ActorFlavor: FIRST_PERSON_HINT,
+					convergenceTier2ActorFlavor: FIRST_PERSON_HINT,
+				},
+			};
 	}
 }
 
-export function buildDualBindingPrompt(
-	types: ObjectiveType[],
-	settingA: string,
-	settingB: string,
-	theme: string,
-	weatherA: string,
-	weatherB: string,
-	timeOfDayA: string,
-	timeOfDayB: string,
-	obstacleCount: number,
-): BindingPromptResult {
-	const skeletons = types.map((t, i) => mintSkeleton(t, i));
-	const decoys = mintDecoys();
+function describeBinding(skeleton: BindingSkeleton, i: number): string {
+	const shape = JSON.stringify(bindingShape(skeleton), null, 2);
+	return `Binding ${i} (${skeleton.type}): use this exact JSON shape (as element ${i} of "bindings"):\n${shape}`;
+}
 
-	const lines: string[] = [
+function describeObstacles(count: number): string[] {
+	if (count === 0) return [];
+	return [
+		``,
+		`Obstacles (${count}):`,
+		...obstacleIds(count).map(
+			(id) =>
+				`  obstacle id="${id}": name, examineDescription, shiftFlavor (no {actor})`,
+		),
+	];
+}
+
+export function buildDualBindingPrompt(phase: DualBindingPhase): string {
+	return [
 		`Generate a dual A/B content pack for:`,
-		`  settingA="${settingA}", weatherA="${weatherA}", timeOfDayA="${timeOfDayA}"`,
-		`  settingB="${settingB}", weatherB="${weatherB}", timeOfDayB="${timeOfDayB}"`,
-		`  theme="${theme}"`,
+		`  settingA="${phase.settingA}", weatherA="${phase.weatherA}", timeOfDayA="${phase.timeOfDayA}"`,
+		`  settingB="${phase.settingB}", weatherB="${phase.weatherB}", timeOfDayB="${phase.timeOfDayB}"`,
+		`  theme="${phase.theme}"`,
 		``,
 		`Entity bindings to author (use EXACTLY these IDs, same across A and B; only flavor/names differ):`,
-	];
-
-	for (let i = 0; i < skeletons.length; i++) {
-		// biome-ignore lint/style/noNonNullAssertion: bounded index
-		lines.push(describeSkeletonInUserMessage(skeletons[i]!, i));
-	}
-
-	lines.push(``);
-	lines.push(`Decoys (always exactly 2):`);
-	for (const d of decoys) {
-		lines.push(
-			`  decoy id="${d.id}": name, examineDescription (MUST NOT contain use-cue), proximityFlavor, useOutcome`,
-		);
-	}
-
-	if (obstacleCount > 0) {
-		lines.push(``);
-		lines.push(`Obstacles (${obstacleCount}):`);
-		for (const id of obstacleIds(obstacleCount)) {
-			lines.push(
-				`  obstacle id="${id}": name, examineDescription, shiftFlavor (no {actor})`,
-			);
-		}
-	}
-
-	lines.push(``);
-	lines.push(`Also generate per-setting: wallName.`);
-	lines.push(
+		...phase.bindings.map(describeBinding),
+		``,
+		`Decoys (always exactly 2):`,
+		...phase.decoyIds.map(
+			(id) =>
+				`  decoy id="${id}": name, examineDescription (MUST NOT contain use-cue), proximityFlavor, useOutcome`,
+		),
+		...describeObstacles(phase.obstacleCount),
+		``,
+		`Also generate per-setting: wallName.`,
 		`settingA and settingB must reference the same entity IDs but use different names/flavors.`,
-	);
-
-	return {
-		skeletons,
-		decoys,
-		userMessage: lines.join("\n"),
-	};
+	].join("\n");
 }

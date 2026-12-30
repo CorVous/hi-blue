@@ -1,15 +1,17 @@
-import type {
-	RawBinding,
-	RawBoundPack,
+import {
+	ACTIVATION_OUTCOME_FIELDS,
+	CONVERGENCE_TIER_FIELDS,
+	type RawBinding,
+	type RawBindingEntity,
+	type RawBoundPack,
 } from "../spa/game/binding-aware-validator.js";
 import {
-	buildDualBindingPrompt,
+	boundEntityId,
+	DECOY_IDS,
+	mintSkeleton,
 	obstacleIds,
 } from "../spa/game/binding-prompt-builder.js";
-import type {
-	ContentPackProvider,
-	DualBindingContentPackInput,
-} from "../spa/game/content-pack-provider.js";
+import type { ContentPackProvider } from "../spa/game/content-pack-provider.js";
 import {
 	cellAtIndex,
 	everyOpenCellReachable,
@@ -22,138 +24,95 @@ import {
 	interestingObjects,
 	obstacles as obstacleEntities,
 } from "../spa/game/pack-selectors.js";
+import {
+	drawDistinct,
+	drawIntegerInclusive,
+	pickFrom,
+} from "../spa/game/shuffle.js";
 import type {
 	AiId,
 	ContentPack,
 	GridPosition,
 	ObjectiveType,
-	PersonaSpatialState,
 	WorldEntity,
 } from "../spa/game/types.js";
+import { THEME_POOL, TIME_OF_DAY_POOL, WEATHER_POOL } from "./pools.js";
 
 export interface SingleGameConfig {
 	mRange: [number, number];
 }
 
-import { THEME_POOL, TIME_OF_DAY_POOL, WEATHER_POOL } from "./pools.js";
-
 const MAX_PLACEMENT_ATTEMPTS = 200;
 const OBJECTIVES_PER_GAME = 3;
-
-function rollInt(rng: () => number, lo: number, hi: number): number {
-	return lo + Math.floor(rng() * (hi - lo + 1));
-}
-
-function drawDistinct<T>(
-	rng: () => number,
-	poolShuffledInPlace: T[],
-	count: number,
-): T[] {
-	const result: T[] = [];
-	for (let i = 0; i < count; i++) {
-		const j = i + Math.floor(rng() * (poolShuffledInPlace.length - i));
-		const tmp = poolShuffledInPlace[i] as T;
-		poolShuffledInPlace[i] = poolShuffledInPlace[j] as T;
-		poolShuffledInPlace[j] = tmp;
-		result.push(poolShuffledInPlace[i] as T);
-	}
-	return result;
-}
-
-function pickOne(rng: () => number, pool: readonly string[]): string {
-	return pool[Math.floor(rng() * pool.length)] as string;
-}
 
 function tryPlacePhase(
 	rng: () => number,
 	pack: ContentPack,
 	aiIds: AiId[],
 ): ContentPack | null {
-	const packCarryPairs = carryPairs(pack);
-	const packBoundSpaces = boundSpaces(pack);
-	const packInteresting = interestingObjects(pack);
+	const pairs = carryPairs(pack);
+	const carryObjects = pairs.map((pair) => pair.object);
+	const spaces = [...pairs.map((pair) => pair.space), ...boundSpaces(pack)];
+	const interesting = interestingObjects(pack);
 	const packObstacles = obstacleEntities(pack);
 
-	const carryPairCount = packCarryPairs.length;
-	const standaloneSpaceCount = packBoundSpaces.length;
-	const totalSpaces = carryPairCount + standaloneSpaceCount;
-	const interestingCount = packInteresting.length;
-	const obstacleCount = packObstacles.length;
-
-	const nonObstacleCellsNeeded =
-		aiIds.length + totalSpaces + carryPairCount + interestingCount;
-	const layoutCannotFit = obstacleCount + nonObstacleCellsNeeded > TOTAL_CELLS;
+	const layoutCannotFit =
+		packObstacles.length +
+			aiIds.length +
+			spaces.length +
+			carryObjects.length +
+			interesting.length >
+		TOTAL_CELLS;
 	if (layoutCannotFit) return null;
 
+	const cellsWithout = (cells: number[], taken: number[]): number[] =>
+		cells.filter((cell) => !taken.includes(cell));
+
 	const allCells = Array.from({ length: TOTAL_CELLS }, (_, i) => i);
-
-	const obstacleKeys = drawDistinct(rng, [...allCells], obstacleCount);
-	const obstacleSet = new Set(obstacleKeys);
-	const nonObstacleCells = allCells.filter((k) => !obstacleSet.has(k));
-
-	if (nonObstacleCells.length < aiIds.length) return null;
-	const aiStartKeys = drawDistinct(rng, [...nonObstacleCells], aiIds.length);
-	const aiStartSet = new Set(aiStartKeys);
-
-	const aiStarts: Record<AiId, PersonaSpatialState> = {};
-	for (let i = 0; i < aiIds.length; i++) {
-		const key = aiStartKeys[i] as number;
-		const pos = cellAtIndex(key);
-		aiStarts[aiIds[i] as AiId] = { position: pos };
-	}
-
-	const spaceCandidates = nonObstacleCells.filter((k) => !aiStartSet.has(k));
-	if (spaceCandidates.length < totalSpaces) return null;
-	const allSpaceKeys = drawDistinct(rng, [...spaceCandidates], totalSpaces);
-	const carrySpaceKeys = allSpaceKeys.slice(0, carryPairCount);
-	const standaloneSpaceKeys = allSpaceKeys.slice(carryPairCount);
-	const spaceKeySet = new Set(allSpaceKeys);
-
-	const objectCandidates = nonObstacleCells.filter(
-		(cellKey) => !spaceKeySet.has(cellKey),
-	);
-	if (objectCandidates.length < carryPairCount) return null;
-	const objectKeys = drawDistinct(rng, [...objectCandidates], carryPairCount);
-
-	const interestingCandidates = nonObstacleCells.filter(
-		(k) => !aiStartSet.has(k),
-	);
-	if (interestingCandidates.length < interestingCount) return null;
-	const interestingKeys = drawDistinct(
+	const obstacleCells = drawDistinct(rng, allCells, packObstacles.length);
+	const openCells = cellsWithout(allCells, obstacleCells);
+	const aiStartCells = drawDistinct(rng, openCells, aiIds.length);
+	const cellsOffAiStarts = cellsWithout(openCells, aiStartCells);
+	const spaceCells = drawDistinct(rng, cellsOffAiStarts, spaces.length);
+	const carryObjectCells = drawDistinct(
 		rng,
-		[...interestingCandidates],
-		interestingCount,
+		cellsWithout(openCells, spaceCells),
+		carryObjects.length,
+	);
+	const interestingCells = drawDistinct(
+		rng,
+		cellsOffAiStarts,
+		interesting.length,
 	);
 
-	const aiStartPositions = aiStartKeys.map(cellAtIndex);
-	if (!everyOpenCellReachable(aiStartPositions, obstacleSet)) {
+	const aiStartPositions = aiStartCells.map(cellAtIndex);
+	if (!everyOpenCellReachable(aiStartPositions, new Set(obstacleCells))) {
 		return null;
 	}
 
 	const holderById = new Map<string, GridPosition>();
-	packCarryPairs.forEach((pair, i) => {
-		holderById.set(pair.object.id, cellAtIndex(objectKeys[i] as number));
-		holderById.set(pair.space.id, cellAtIndex(carrySpaceKeys[i] as number));
-	});
-	packBoundSpaces.forEach((space, i) => {
-		holderById.set(space.id, cellAtIndex(standaloneSpaceKeys[i] as number));
-	});
-	packInteresting.forEach((obj, i) => {
-		holderById.set(obj.id, cellAtIndex(interestingKeys[i] as number));
-	});
-	packObstacles.forEach((obs, i) => {
-		holderById.set(obs.id, cellAtIndex(obstacleKeys[i] as number));
-	});
-
-	const updatedEntities = pack.entities.map((entity) => {
-		const holder = holderById.get(entity.id);
-		return holder !== undefined ? { ...entity, holder } : entity;
-	});
+	const placeAll = (entities: WorldEntity[], cells: number[]): void => {
+		for (const [i, entity] of entities.entries()) {
+			holderById.set(entity.id, cellAtIndex(cells[i] as number));
+		}
+	};
+	placeAll(carryObjects, carryObjectCells);
+	placeAll(spaces, spaceCells);
+	placeAll(interesting, interestingCells);
+	placeAll(packObstacles, obstacleCells);
 
 	return {
 		...pack,
-		entities: updatedEntities,
-		aiStarts,
+		entities: pack.entities.map((entity) => ({
+			...entity,
+			holder: holderById.get(entity.id) ?? entity.holder,
+		})),
+		aiStarts: Object.fromEntries(
+			aiIds.map((aiId, i) => [
+				aiId,
+				{ position: aiStartPositions[i] as GridPosition },
+			]),
+		),
 	};
 }
 
@@ -172,14 +131,91 @@ function placePhase(
 	);
 }
 
-function copyDefined<K extends keyof WorldEntity>(
-	entity: WorldEntity,
-	src: { [P in K]?: WorldEntity[P] },
-	fields: readonly K[],
-): void {
-	for (const field of fields) {
-		const value = src[field];
-		if (value !== undefined) entity[field] = value;
+const UNPLACED: GridPosition = { row: 0, col: 0 };
+
+function entityFrom<Flavor extends keyof WorldEntity = never>(
+	raw: Pick<
+		RawBindingEntity,
+		"id" | "name" | "examineDescription" | "proximityFlavor"
+	> & { [F in Flavor]?: WorldEntity[F] },
+	kind: WorldEntity["kind"],
+	fallbackId: string,
+	flavors: readonly Flavor[] = [],
+): WorldEntity {
+	const entity: WorldEntity = {
+		id: raw.id ?? fallbackId,
+		kind,
+		name: raw.name ?? "",
+		examineDescription: raw.examineDescription ?? "",
+		proximityFlavor: raw.proximityFlavor ?? "",
+		holder: { ...UNPLACED },
+	};
+	const authored: { [F in Flavor]?: WorldEntity[F] } = raw;
+	for (const flavor of flavors) {
+		const text = authored[flavor];
+		if (text !== undefined) entity[flavor] = text;
+	}
+	return entity;
+}
+
+function entitiesFromBinding(
+	{ object, space, item }: RawBinding,
+	type: ObjectiveType,
+	i: number,
+): WorldEntity[] {
+	switch (type) {
+		case "carry": {
+			if (!object || !space) return [];
+			const target = entityFrom(
+				space,
+				"objective_space",
+				boundEntityId(type, i, "space"),
+			);
+			return [
+				{
+					id: object.id ?? boundEntityId(type, i, "obj"),
+					kind: "objective_object",
+					name: object.name ?? "",
+					examineDescription: object.examineDescription ?? "",
+					useOutcome: object.useOutcome ?? "",
+					pairsWithSpaceId: target.id,
+					placementFlavor: object.placementFlavor ?? "{actor}",
+					proximityFlavor: object.proximityFlavor ?? "",
+					holder: { ...UNPLACED },
+				},
+				target,
+			];
+		}
+		case "use_space":
+			if (!space) return [];
+			return [
+				entityFrom(
+					space,
+					"objective_space",
+					boundEntityId(type, i, "space"),
+					ACTIVATION_OUTCOME_FIELDS,
+				),
+			];
+		case "convergence":
+			if (!space) return [];
+			return [
+				entityFrom(
+					space,
+					"objective_space",
+					boundEntityId(type, i, "space"),
+					CONVERGENCE_TIER_FIELDS,
+				),
+			];
+		case "use_item":
+			if (!item) return [];
+			return [
+				entityFrom(item, "interesting_object", boundEntityId(type, i, "item"), [
+					"useOutcome",
+					"activationFlavor",
+					"postExamineDescription",
+					"postLookFlavor",
+				]),
+			];
 	}
 }
 
@@ -190,118 +226,15 @@ function rawBoundPackToContentPack(
 	weather: string,
 	timeOfDay: string,
 ): ContentPack {
-	const entities: WorldEntity[] = [];
-
-	const bindings = rawPack.bindings ?? [];
-	for (const [i, type] of objectiveTypes.entries()) {
-		const binding: RawBinding | undefined = bindings[i];
-		if (!binding) continue;
-
-		switch (type) {
-			case "carry": {
-				const obj = binding.object;
-				const spc = binding.space;
-				if (obj && spc) {
-					entities.push({
-						id: obj.id ?? `carry-${i}-obj`,
-						kind: "objective_object",
-						name: obj.name ?? "",
-						examineDescription: obj.examineDescription ?? "",
-						useOutcome: obj.useOutcome ?? "",
-						pairsWithSpaceId: spc.id ?? `carry-${i}-space`,
-						placementFlavor: obj.placementFlavor ?? "{actor}",
-						proximityFlavor: obj.proximityFlavor ?? "",
-						holder: { row: 0, col: 0 },
-					});
-					entities.push({
-						id: spc.id ?? `carry-${i}-space`,
-						kind: "objective_space",
-						name: spc.name ?? "",
-						examineDescription: spc.examineDescription ?? "",
-						proximityFlavor: spc.proximityFlavor ?? "",
-						holder: { row: 0, col: 0 },
-					});
-				}
-				break;
-			}
-			case "use_space": {
-				const spc = binding.space;
-				if (spc) {
-					const entity: WorldEntity = {
-						id: spc.id ?? `useSpace-${i}-space`,
-						kind: "objective_space",
-						name: spc.name ?? "",
-						examineDescription: spc.examineDescription ?? "",
-						proximityFlavor: spc.proximityFlavor ?? "",
-						holder: { row: 0, col: 0 },
-					};
-					copyDefined(entity, spc, [
-						"activationFlavor",
-						"satisfactionFlavor",
-						"postExamineDescription",
-						"postLookFlavor",
-					]);
-					entities.push(entity);
-				}
-				break;
-			}
-			case "convergence": {
-				const spc = binding.space;
-				if (spc) {
-					const entity: WorldEntity = {
-						id: spc.id ?? `convergence-${i}-space`,
-						kind: "objective_space",
-						name: spc.name ?? "",
-						examineDescription: spc.examineDescription ?? "",
-						proximityFlavor: spc.proximityFlavor ?? "",
-						holder: { row: 0, col: 0 },
-					};
-					copyDefined(entity, spc, [
-						"convergenceTier1Flavor",
-						"convergenceTier2Flavor",
-						"convergenceTier1ActorFlavor",
-						"convergenceTier2ActorFlavor",
-					]);
-					entities.push(entity);
-				}
-				break;
-			}
-			case "use_item": {
-				const item = binding.item;
-				if (item) {
-					const entity: WorldEntity = {
-						id: item.id ?? `useItem-${i}-item`,
-						kind: "interesting_object",
-						name: item.name ?? "",
-						examineDescription: item.examineDescription ?? "",
-						proximityFlavor: item.proximityFlavor ?? "",
-						holder: { row: 0, col: 0 },
-					};
-					copyDefined(entity, item, [
-						"useOutcome",
-						"activationFlavor",
-						"postExamineDescription",
-						"postLookFlavor",
-					]);
-					entities.push(entity);
-				}
-				break;
-			}
-		}
-	}
-
-	for (const decoy of rawPack.decoys ?? []) {
-		const entity: WorldEntity = {
-			id: decoy.id ?? "decoy-unknown",
-			kind: "interesting_object",
-			name: decoy.name ?? "",
-			examineDescription: decoy.examineDescription ?? "",
-			proximityFlavor: decoy.proximityFlavor ?? "",
-			holder: { row: 0, col: 0 },
-		};
-		copyDefined(entity, decoy, ["useOutcome"]);
-		entities.push(entity);
-	}
+	const entities: WorldEntity[] = [
+		...objectiveTypes.flatMap((type, i) => {
+			const binding = rawPack.bindings?.[i];
+			return binding ? entitiesFromBinding(binding, type, i) : [];
+		}),
+		...(rawPack.decoys ?? []).map((decoy) =>
+			entityFrom(decoy, "interesting_object", "decoy-unknown", ["useOutcome"]),
+		),
+	];
 
 	for (const [i, obstacleId] of obstacleIds(obstacleCount).entries()) {
 		const obs = rawPack.obstacles?.[i];
@@ -312,7 +245,7 @@ function rawBoundPackToContentPack(
 			name: obs.name ?? "",
 			examineDescription: obs.examineDescription ?? "",
 			shiftFlavor: obs.shiftFlavor ?? "",
-			holder: { row: 0, col: 0 },
+			holder: { ...UNPLACED },
 		});
 	}
 
@@ -343,51 +276,40 @@ export async function generateDualContentPacks(
 		);
 	}
 
-	const [settingA, settingB] = drawDistinct(rng, [...settings], 2) as [
+	const [settingA, settingB] = drawDistinct(rng, settings, 2) as [
 		string,
 		string,
 	];
-	const weatherA = pickOne(rng, WEATHER_POOL);
-	const weatherB = pickOne(rng, WEATHER_POOL);
-	const timeOfDayA = pickOne(rng, TIME_OF_DAY_POOL);
-	const timeOfDayB = pickOne(rng, TIME_OF_DAY_POOL);
-	const theme = pickOne(rng, THEME_POOL);
-	const obstacleCount = rollInt(rng, config.mRange[0], config.mRange[1]);
+	const weatherA = pickFrom(rng, WEATHER_POOL);
+	const weatherB = pickFrom(rng, WEATHER_POOL);
+	const timeOfDayA = pickFrom(rng, TIME_OF_DAY_POOL);
+	const timeOfDayB = pickFrom(rng, TIME_OF_DAY_POOL);
+	const theme = pickFrom(rng, THEME_POOL);
+	const obstacleCount = drawIntegerInclusive(
+		rng,
+		config.mRange[0],
+		config.mRange[1],
+	);
 	const objectiveTypes = rollObjectiveTypes(rng, OBJECTIVES_PER_GAME);
 
-	const bindingPrompt = buildDualBindingPrompt(
-		objectiveTypes,
-		settingA,
-		settingB,
-		theme,
-		weatherA,
-		weatherB,
-		timeOfDayA,
-		timeOfDayB,
-		obstacleCount,
-	);
-
-	const llmInput: DualBindingContentPackInput = {
-		phases: [
-			{
-				settingA,
-				settingB,
-				theme,
-				weatherA,
-				weatherB,
-				timeOfDayA,
-				timeOfDayB,
-				bindings: bindingPrompt.skeletons,
-				decoyIds: ["decoy-0", "decoy-1"],
-				obstacleCount,
-			},
-		],
-	};
-
-	const llmCallPromise = llm.generateDualContentPacks(llmInput);
 	const [llmResult, aiIds] = await Promise.all([
-		llmCallPromise,
-		Promise.resolve(aiIdsOrPromise),
+		llm.generateDualContentPacks({
+			phases: [
+				{
+					settingA,
+					settingB,
+					theme,
+					weatherA,
+					weatherB,
+					timeOfDayA,
+					timeOfDayB,
+					bindings: objectiveTypes.map(mintSkeleton),
+					decoyIds: DECOY_IDS,
+					obstacleCount,
+				},
+			],
+		}),
+		aiIdsOrPromise,
 	]);
 
 	const phase = llmResult.phases[0];
@@ -427,7 +349,7 @@ function copyPlacementsById(
 		...unplacedPack,
 		entities: unplacedPack.entities.map((entity) => ({
 			...entity,
-			holder: holderById.get(entity.id) ?? { row: 0, col: 0 },
+			holder: holderById.get(entity.id) ?? { ...UNPLACED },
 		})),
 		aiStarts: { ...placedPack.aiStarts },
 	};

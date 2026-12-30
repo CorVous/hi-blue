@@ -1,6 +1,11 @@
 import { availableTools } from "./available-tools";
 import { dispatchAiTurn } from "./dispatcher";
-import { appendMessage, FAREWELL_LINE, personaName } from "./engine";
+import {
+	appendLogEntry,
+	appendMessage,
+	FAREWELL_LINE,
+	personaName,
+} from "./engine";
 import { buildOpenAiMessages } from "./openai-message-builder";
 import {
 	buildAiContext,
@@ -13,7 +18,6 @@ import { parseToolCallArguments } from "./tool-registry";
 import type {
 	AiId,
 	AiTurnAction,
-	ConversationEntry,
 	GameState,
 	RoundActionRecord,
 	ToolName,
@@ -43,7 +47,7 @@ export interface PreparedDaemonTurn {
 	promptEntities: Record<string, DiskEntityState>;
 }
 
-export interface DaemonTurnResponse {
+interface DaemonTurnResponse {
 	toolCalls: EmittedToolCall[];
 	costUsd?: number | undefined;
 }
@@ -66,7 +70,7 @@ export function prepareDaemonTurn(
 	};
 }
 
-export interface CarriedDaemonMemory extends DaemonTurnMemory {
+interface CarriedDaemonMemory extends DaemonTurnMemory {
 	diskSnapshot: string;
 	diskEntities: Record<string, DiskEntityState>;
 }
@@ -201,7 +205,7 @@ export function settleDaemonTurn(
 		description: string,
 		diskDelta?: string,
 	) {
-		const toolCallEntry: ConversationEntry = {
+		state = appendLogEntry(state, aiId, {
 			kind: "tool-call",
 			round: state.round,
 			aiId,
@@ -211,14 +215,7 @@ export function settleDaemonTurn(
 			result: description,
 			success,
 			...(diskDelta !== undefined ? { diskDelta } : {}),
-		};
-		state = {
-			...state,
-			conversationLogs: {
-				...state.conversationLogs,
-				[aiId]: [...(state.conversationLogs[aiId] ?? []), toolCallEntry],
-			},
-		};
+		});
 	}
 
 	function actionDiskDelta(): string | undefined {

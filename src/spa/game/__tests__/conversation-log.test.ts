@@ -1,15 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { renderEntry } from "../conversation-log.js";
 import type { WorldEntity } from "../types.js";
+import { makeEntity } from "./fixtures/make-game-state.js";
 
 function makeItem(id: string, name: string): WorldEntity {
-	return {
-		id,
-		kind: "interesting_object",
-		name,
-		examineDescription: `A ${name}.`,
-		holder: { row: 0, col: 0 },
-	};
+	return makeEntity(id, "interesting_object", { row: 0, col: 0 }, { name });
 }
 
 describe("renderEntry — message (incoming from blue)", () => {

@@ -7,12 +7,8 @@ import {
 	loadSession,
 	saveActiveSession,
 } from "../../persistence/session-storage";
-import type { RawBinding, RawBoundPack } from "../binding-aware-validator";
 import { isPlayerChatLockedOut } from "../complication-engine";
-import {
-	type DualBindingContentPackInput,
-	MockContentPackProvider,
-} from "../content-pack-provider";
+import { MockContentPackProvider } from "../content-pack-provider";
 import {
 	cellAtIndex,
 	cellIndex,
@@ -29,129 +25,20 @@ import type {
 	RoundTurnResult,
 } from "../round-llm-provider";
 import { encodeRoundResult } from "../round-result-encoder";
+import { pickFrom } from "../shuffle";
+import { mulberry32 } from "../spike-seed";
 import type { OpenAiTool } from "../tool-registry";
 import type { AiId, GameState } from "../types";
 import { isObjectiveSatisfied } from "../win-condition";
 import { TEST_PERSONAS } from "./fixtures/make-game-state";
+import { answerWithRawPacks } from "./fixtures/raw-content-packs";
 
 const GAMES = 20;
 const ROUNDS_PER_GAME = 40;
 const SAVE_ROUND_TRIP_EVERY = 5;
 const BASE_SEED = 0x5eed;
 
-function mulberry32(seed: number): () => number {
-	let s = seed >>> 0;
-	return () => {
-		s += 0x6d2b79f5;
-		let t = s;
-		t = Math.imul(t ^ (t >>> 15), t | 1);
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
-}
-
-function pick<T>(rng: () => number, items: readonly T[]): T {
-	return items[Math.floor(rng() * items.length)] as T;
-}
-
-function rawBinding(
-	binding: DualBindingContentPackInput["phases"][number]["bindings"][number],
-	index: number,
-	suffix: string,
-): RawBinding {
-	const common = {
-		examineDescription: `Something ${index} ${suffix}.`,
-		proximityFlavor: `Something ${index} is near.`,
-	};
-	switch (binding.type) {
-		case "carry":
-			return {
-				id: `carry-${index}`,
-				type: "carry",
-				object: {
-					...common,
-					id: binding.objectId ?? `carry-${index}-obj`,
-					name: `relic ${index} ${suffix}`,
-					useOutcome: "{actor} turns it over.",
-					placementFlavor: "{actor} sets it down.",
-				},
-				space: {
-					...common,
-					id: binding.spaceId ?? `carry-${index}-space`,
-					name: `plinth ${index} ${suffix}`,
-				},
-			};
-		case "use_space":
-			return {
-				id: `useSpace-${index}`,
-				type: "use_space",
-				space: {
-					...common,
-					id: binding.spaceId ?? `useSpace-${index}-space`,
-					name: `panel ${index} ${suffix}`,
-					activationFlavor: "The panel wakes.",
-					satisfactionFlavor: "The panel is awake.",
-					postExamineDescription: "An awake panel.",
-					postLookFlavor: "It hums.",
-				},
-			};
-		case "convergence":
-			return {
-				id: `convergence-${index}`,
-				type: "convergence",
-				space: {
-					...common,
-					id: binding.spaceId ?? `convergence-${index}-space`,
-					name: `circle ${index} ${suffix}`,
-					convergenceTier1Flavor: "One stands in the circle.",
-					convergenceTier2Flavor: "Two stand in the circle.",
-					convergenceTier1ActorFlavor: "You stand in the circle.",
-					convergenceTier2ActorFlavor: "The circle closes.",
-				},
-			};
-		default:
-			return {
-				id: `useItem-${index}`,
-				type: "use_item",
-				item: {
-					...common,
-					id: binding.itemId ?? `useItem-${index}-item`,
-					name: `switch ${index} ${suffix}`,
-					useOutcome: "{actor} flicks it.",
-					activationFlavor: "The switch clicks on.",
-					postExamineDescription: "A switch, on.",
-					postLookFlavor: "It glows.",
-				},
-			};
-	}
-}
-
-const packProvider = new MockContentPackProvider((input) => ({
-	phases: input.phases.map((phase) => {
-		const variant = (setting: string, suffix: string): RawBoundPack => ({
-			setting,
-			wallName: `wall ${suffix}`,
-			bindings: phase.bindings.map((b, i) => rawBinding(b, i, suffix)),
-			decoys: phase.decoyIds.map((id, i) => ({
-				id,
-				name: i === 0 ? `lamp ${suffix}` : `Lamp ${suffix}`,
-				examineDescription: "A lamp.",
-				proximityFlavor: "A lamp is near.",
-				useOutcome: "{actor} clicks the lamp.",
-			})),
-			obstacles: Array.from({ length: phase.obstacleCount }, (_, i) => ({
-				id: `obstacle-${i}`,
-				name: `crate ${i} ${suffix}`,
-				examineDescription: "A crate.",
-				shiftFlavor: "The crate slides.",
-			})),
-		});
-		return {
-			rawPackA: variant(phase.settingA, "A"),
-			rawPackB: variant(phase.settingB, "B"),
-		};
-	}),
-}));
+const packProvider = new MockContentPackProvider(answerWithRawPacks);
 
 interface OfferedCall {
 	aiId: AiId;
@@ -166,7 +53,7 @@ function argumentsFor(tool: OpenAiTool, rng: () => number): string {
 	>;
 	const args: Record<string, string> = {};
 	for (const [key, schema] of Object.entries(properties)) {
-		args[key] = schema.enum ? pick(rng, schema.enum) : `fuzz ${rng()}`;
+		args[key] = schema.enum ? pickFrom(rng, schema.enum) : `fuzz ${rng()}`;
 	}
 	return JSON.stringify(args);
 }
@@ -225,21 +112,22 @@ class FuzzProvider implements RoundLLMProvider {
 			});
 		};
 		if (messageTool && rng() < 0.6) offer(messageTool);
-		if (actionTools.length > 0 && rng() < 0.8) offer(pick(rng, actionTools));
+		if (actionTools.length > 0 && rng() < 0.8)
+			offer(pickFrom(rng, actionTools));
 
 		const junkCount = Math.floor(rng() * 3);
 		for (let i = 0; i < junkCount; i++) {
 			const junk =
 				rng() < 0.5 || tools.length === 0
-					? pick(rng, JUNK_CALLS)
+					? pickFrom(rng, JUNK_CALLS)
 					: (() => {
-							const tool = pick(rng, tools);
+							const tool = pickFrom(rng, tools);
 							return {
 								name: tool.function.name,
 								argumentsJson: argumentsFor(tool, rng),
 							};
 						})();
-			toolCalls.push({ id: pick(rng, ["", "call_0", "dup"]), ...junk });
+			toolCalls.push({ id: pickFrom(rng, ["", "call_0", "dup"]), ...junk });
 		}
 		return { assistantText: "", toolCalls, costUsd };
 	}
@@ -409,7 +297,7 @@ async function playGame(
 		if (before.isComplete) break;
 		const exhaustedBefore = new Set(before.exhausted);
 		const provider = new FuzzProvider(llmRng, round);
-		const addressed = pick(llmRng, aiIds);
+		const addressed = pickFrom(llmRng, aiIds);
 
 		const { result, nextState } = await session.submitMessage(
 			addressed,

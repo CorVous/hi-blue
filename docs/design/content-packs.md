@@ -23,16 +23,15 @@ Three interfaces isolate every LLM call so tests and evals never touch the netwo
   `MockRoundLLMProvider` cycles its scripted results in order. It accepts a bare
   string (just the text) or `{ toolCall }` (one tool call) as shorthand for a full
   `RoundTurnResult`.
-- `bootstrap.ts` re-exports `ContentPackProvider` and `SynthesisProvider` so
-  `views/start.ts` can take the types without importing the provider modules,
-  which would create an import cycle.
 - `OpenAiMessage` is defined in `round-llm-provider.ts`, not `llm-client.ts`, so
   both the browser and the server-side proxy can import it without pulling in
   browser globals.
-- Both JSON-mode providers (content packs, synthesis) read `content` and fall back
-  to `reasoning` when `content` is empty. They share that step and the
-  `JSON.parse` in `parseJsonCompletion` (`json-completion.ts`), each passing
-  its own label and error class. GLM-4.7, the model pinned before
+- Both JSON-mode providers (content packs, synthesis) extend `JsonModeProvider`
+  (`json-completion.ts`), which owns the constructor options, the call, the
+  "is this error final?" test and the backoff. Each provider keeps only its
+  prompts, its validation and its retry loop. `completeJson` reads `content` and
+  falls back to `reasoning` when `content` is empty; each provider passes its own
+  label and error class. GLM-4.7, the model pinned before
   DeepSeek V4.1 Flash, sometimes returned its whole answer in the reasoning
   channel, and the fallback costs nothing to keep.
 - `CapHitError` (the spend cap, HTTP 429) is never retried by any provider. It
@@ -63,7 +62,8 @@ Three interfaces isolate every LLM call so tests and evals never touch the netwo
   or end in `errored`. In `__DEV__` builds, the game view uses them to drive the
   per-daemon footer status indicator. `first-token` fires only once a text
   delta arrives, so a stream that errors before its first chunk goes straight
-  from `started` to `errored`.
+  from `started` to `errored`. `lifecycleReporter` tags every event with the
+  Daemon id for both implementations.
 - Both JSON-mode providers take an optional `signal` at construction and pass
   it to every call. Once it is aborted they stop: no retry, and a backoff in
   progress ends at once (`sleepUnlessAborted`).
@@ -83,15 +83,21 @@ Generation is type-first ([ADR 0014](../adr/0014-type-first-objective-authoring.
 
 1. `rollObjectiveTypes` draws the Objective types in code, before any LLM
    call. It draws uniformly with replacement over `OBJECTIVE_TYPES`.
-2. `binding-prompt-builder.ts` mints a `BindingSkeleton` per type, with fixed
-   entity ids: `carry-{i}-obj`/`carry-{i}-space`, `useSpace-{i}-space`,
-   `useItem-{i}-item` and `convergence-{i}-space`. It also mints two decoys
-   (`decoy-0`, `decoy-1`) and `obstacle-{i}` ids. Which id fields a skeleton sets
+2. `mintSkeleton` (`binding-prompt-builder.ts`) mints a `BindingSkeleton` per
+   type, with fixed entity ids: `carry-{i}-obj`/`carry-{i}-space`, `useSpace-{i}-space`,
+   `useItem-{i}-item` and `convergence-{i}-space`. The same module holds
+   the two decoy ids (`DECOY_IDS`) and mints the `obstacle-{i}` ids. Which id fields a skeleton sets
    depends on its type: `objectId` is set only for carry, `itemId` only for
    use_item, and `spaceId` for every type except use_item.
 3. The LLM authors only the flavor fields for each binding. It must echo the
    minted ids exactly. `buildObjectiveRecords` later finds entities by these
-   ids, so a renamed id would break the Objective.
+   ids, so a renamed id would break the Objective. Every module gets the ids from
+   `boundEntityId`, so the format is written down once.
+
+The generator puts the skeletons in a `DualBindingPhase`, and
+`buildDualBindingPrompt` and the validator both read that one object. Each
+binding's JSON shape in the user message is a plain object printed with
+`JSON.stringify(shape, null, 2)`.
 
 A **binding** is the tie between one minted entity (two for Carry) and the
 Objective type it serves (CONTEXT.md, "Objective binding"). Generation is always
@@ -115,7 +121,7 @@ import the provider and the two modules do not form an import cycle.
 The field lists at the top of the module mirror the system prompt. Each binding
 has a `*_REQUIRED_FIELDS` list and, where it applies, a `*_FORBIDDEN_FIELDS` list.
 When you change one, change `DUAL_CONTENT_PACK_SYSTEM_PROMPT` and
-`describeSkeletonInUserMessage` with it.
+`bindingShape` with it.
 
 | Rule | Checks |
 |---|---|
@@ -128,9 +134,10 @@ When you change one, change `DUAL_CONTENT_PACK_SYSTEM_PROMPT` and
 | `verb-of-activation` | A use_space or use_item `examineDescription` has no use-cue keyword, or a decoy's has one. |
 | `structural` | The response is not an object, or a dual response has no phase 0. |
 
-**Warnings, not errors.** A use-cue in a carry or convergence space's
-`examineDescription` becomes a warning. The warning goes back in the `ok` value
-and does not trigger a retry.
+**Not checked.** A use-cue in a carry or convergence space's
+`examineDescription` breaks the prompt's rule but passes validation, so it does
+not trigger a retry. The validator used to collect these as warnings in the `ok`
+value, but nothing read them, so they were removed.
 
 ### Prose tells
 
@@ -182,8 +189,8 @@ Each generation makes up to `OUTER_ATTEMPT_BUDGET` (3) attempts.
   the model could not tell which pack to fix. The model is asked to repair the
   JSON in place and keep the ids and any fields that passed.
 - **Hard error** (empty response, JSON parse failure, network, a retryable
-  HTTP status). The provider waits `BACKOFF_MS_BEFORE_RETRY[attempt]` (or a
-  longer `Retry-After`, capped at 10 s) and retries from a clean conversation:
+  HTTP status). The provider waits `FIRST_RETRY_BACKOFF_MS` (1 s), doubled on
+  each further retry (or a longer `Retry-After`, capped at 10 s), and retries from a clean conversation:
   the previous output and the feedback are both dropped. The cap, 400, 401, 402,
   403 and an aborted signal are rethrown at once.
 - If the last attempt fails, its error is rethrown. If every attempt fails
@@ -353,10 +360,22 @@ CONTEXT.md under **AiId** and **blue**.
 - `spike-seed.ts` (spike #239) exists only for that spike. When `?seed=N` is
   set, `getSpikeRng(label)` returns a Mulberry32 stream seeded from the master
   seed XOR an FNV-1a hash of the label. Each label gets its own stream, so
-  personas and content packs running concurrently do not race for draws. The
+  personas and content packs running concurrently do not race for draws. Seeded
+  tests use the same `mulberry32`. The
   text the LLM writes is still random; the spike accepts that as cosmetic,
   because the choices driven by the rng dominate game-to-game variance. When no
   seed is set, callers fall back to `Math.random`.
+
+## Random draws (`shuffle.ts`)
+
+`pickFrom` (one entry, with replacement), `drawIntegerInclusive`, `drawDistinct`
+(several entries, without replacement) and `fisherYatesShuffledCopy` are the
+shared draw helpers. Seeded games depend on the number and order of draws:
+`pickFrom` and `drawIntegerInclusive` take exactly one each. `drawDistinct` fills
+from the front and `fisherYatesShuffledCopy` from the back, so the same rng gives
+different results and one cannot replace the other.
+`pickFrom` throws on an empty pool instead of returning `undefined`; no caller
+passes one.
 
 ## Tests
 
@@ -370,6 +389,10 @@ CONTEXT.md under **AiId** and **blue**.
   and a $5 budget by default), `makeEntity`, `seededRng`, `makeSilentProvider`,
   `withCountdownZero` and `withPackOrderedWorld`. Suites keep a small local
   wrapper when their setup genuinely differs.
+- `__tests__/fixtures/raw-content-packs.ts` answers a content-pack request with
+  raw packs for any binding types. The generator tests and the round fuzz test
+  share it. Its flavor text is not valid by the validator's rules, so tests of
+  the browser provider build their own packs.
 - `src/content/__tests__/content-pack-generator.test.ts` checks the placement
   constraints of `generateDualContentPacks` directly over seeded runs: obstacles
   never share a cell, nothing else sits on an obstacle, every open cell is

@@ -49,73 +49,69 @@ function uniqueReplayIds(
 	return replayIds;
 }
 
+function replayedToolCall(
+	id: string,
+	name: string,
+	argumentsJson: string,
+	result: string,
+): OpenAiMessage[] {
+	return [
+		{
+			role: "assistant",
+			content: null,
+			tool_calls: [
+				{ type: "function", id, function: { name, arguments: argumentsJson } },
+			],
+		},
+		{ role: "tool", tool_call_id: id, content: result },
+	];
+}
+
+function replayEntry(
+	entry: ConversationEntry,
+	replayId: string | undefined,
+	ctx: AiContext,
+): OpenAiMessage[] {
+	if (entry.kind === "tool-call") {
+		const result = entry.diskDelta
+			? `${entry.result}\n\n<noticed>\n${entry.diskDelta}\n</noticed>`
+			: entry.result;
+		return replayedToolCall(
+			replayId ?? entry.toolCallId,
+			entry.toolName,
+			entry.toolArgumentsJson,
+			result,
+		);
+	}
+
+	const content = renderEntry(entry, ctx.aiId, ctx.worldSnapshot.entities);
+	if (entry.kind !== "message" || entry.from !== ctx.aiId) {
+		return [{ role: "user", content }];
+	}
+	if (replayId !== undefined && entry.toolArgumentsJson) {
+		return replayedToolCall(
+			replayId,
+			"message",
+			entry.toolArgumentsJson,
+			content,
+		);
+	}
+	return [{ role: "assistant", content }];
+}
+
 export function buildOpenAiMessages(
 	ctx: AiContext,
 	priorToolRoundtrip?: ToolRoundtripMessage,
 	currentRound?: number,
 ): OpenAiMessage[] {
-	const messages: OpenAiMessage[] = [];
-
-	messages.push({ role: "system", content: ctx.toSystemPrompt() });
-
 	const sortedLog = [...ctx.conversationLog].sort((a, b) => a.round - b.round);
 	const replayIds = uniqueReplayIds(sortedLog, ctx.aiId, priorToolRoundtrip);
-	for (const entry of sortedLog) {
-		if (entry.kind === "message" && entry.from === ctx.aiId) {
-			const { toolArgumentsJson } = entry;
-			const toolCallId = replayIds.get(entry);
-			const rendered = renderEntry(entry, ctx.aiId, ctx.worldSnapshot.entities);
-			if (toolCallId !== undefined && toolArgumentsJson) {
-				messages.push({
-					role: "assistant",
-					content: null,
-					tool_calls: [
-						{
-							type: "function" as const,
-							id: toolCallId,
-							function: { name: "message", arguments: toolArgumentsJson },
-						},
-					],
-				});
-				messages.push({
-					role: "tool",
-					tool_call_id: toolCallId,
-					content: rendered,
-				});
-			} else {
-				messages.push({ role: "assistant", content: rendered });
-			}
-		} else if (entry.kind === "tool-call") {
-			const toolCallId = replayIds.get(entry) ?? entry.toolCallId;
-			messages.push({
-				role: "assistant",
-				content: null,
-				tool_calls: [
-					{
-						type: "function" as const,
-						id: toolCallId,
-						function: {
-							name: entry.toolName,
-							arguments: entry.toolArgumentsJson,
-						},
-					},
-				],
-			});
-			const toolContent = entry.diskDelta
-				? `${entry.result}\n\n<noticed>\n${entry.diskDelta}\n</noticed>`
-				: entry.result;
-			messages.push({
-				role: "tool",
-				tool_call_id: toolCallId,
-				content: toolContent,
-			});
-		} else {
-			messages.push({
-				role: "user",
-				content: renderEntry(entry, ctx.aiId, ctx.worldSnapshot.entities),
-			});
-		}
-	}
+	const messages: OpenAiMessage[] = [
+		{ role: "system", content: ctx.toSystemPrompt() },
+		...sortedLog.flatMap((entry) =>
+			replayEntry(entry, replayIds.get(entry), ctx),
+		),
+	];
 
 	if (priorToolRoundtrip && priorToolRoundtrip.assistantToolCalls.length > 0) {
 		messages.push({

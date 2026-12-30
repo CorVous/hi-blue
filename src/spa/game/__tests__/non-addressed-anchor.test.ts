@@ -7,8 +7,7 @@ import {
 	makeTestGame,
 	ROW_AI_STARTS,
 } from "./fixtures/make-game-state";
-
-const SILENT_TURN = "You have received no messages.";
+import { SILENT_TURN } from "./fixtures/prompt-sections";
 
 const INITIATIVE: AiId[] = ["red", "green", "cyan"];
 

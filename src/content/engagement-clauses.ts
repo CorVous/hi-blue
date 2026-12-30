@@ -25,7 +25,7 @@ export const TEMPERAMENT_ENGAGEMENT_BIAS: Record<string, number> = {
 	earnest: 1,
 };
 
-export type EngagementBucket =
+type EngagementBucket =
 	| "very_quiet"
 	| "reserved"
 	| "balanced"

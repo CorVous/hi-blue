@@ -1,3 +1,4 @@
+import { errorMessage } from "../llm-errors.js";
 import {
 	type BootstrapOpts,
 	generateContentPacksOnlySplit,
@@ -22,7 +23,7 @@ export interface PendingCallMeta {
 	lastError?: string;
 }
 
-const PENDING_CALL_RETRY_MAX = 3;
+export const PENDING_CALL_RETRY_MAX = 3;
 
 let currentBootstrap: PendingBootstrap | undefined;
 let currentCallMeta: PendingCallMeta = {};
@@ -48,17 +49,11 @@ function watchContentPacks(entry: PendingBootstrap): void {
 	);
 }
 
-function install(
-	entry: PendingBootstrap,
-	controller: AbortController,
-): PendingBootstrap {
+function install(entry: PendingBootstrap, controller: AbortController): void {
 	const previous = currentBootstrap;
 	currentBootstrap = entry;
 	abortControllers.set(entry, controller);
-	if (previous && previous !== entry) {
-		abortControllers.get(previous)?.abort();
-	}
-	return entry;
+	if (previous) abortControllers.get(previous)?.abort();
 }
 
 export function startBootstrap(opts?: BootstrapOpts): PendingBootstrap {
@@ -132,7 +127,7 @@ export function failPendingBootstrap(
 export function clearPendingBootstrap(): void {
 	const cleared = currentBootstrap;
 	currentBootstrap = undefined;
-	clearPendingCallMeta();
+	currentCallMeta = {};
 	if (cleared) abortControllers.get(cleared)?.abort();
 }
 
@@ -146,16 +141,11 @@ export function recordPendingCall(callName: string): void {
 }
 
 export function recordPendingRetry(error?: unknown): void {
-	const text = error instanceof Error ? error.message : String(error);
 	currentCallMeta = {
 		...currentCallMeta,
 		retryCount: (currentCallMeta.retryCount ?? 0) + 1,
-		lastError: text,
+		lastError: errorMessage(error),
 	};
-}
-
-function clearPendingCallMeta(): void {
-	currentCallMeta = {};
 }
 
 export function getPendingCallMeta(): PendingCallMeta {

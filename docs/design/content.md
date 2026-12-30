@@ -63,6 +63,10 @@ so Pack B can never hold an obstacle that Pack A did not place; the validator
 already rejects a pack with any other number of obstacles.
 Placement writes holders back in place, so this stays the pack order.
 
+The fields inside each entity also have a fixed order. Saves serialise a pack
+with `JSON.stringify`, which follows key order, so a carry object is written out
+field by field rather than built from the shared `entityFrom`.
+
 ## Personas (`persona-generator.ts`)
 
 - Names are 4 random characters from `[a-z0-9]`. After

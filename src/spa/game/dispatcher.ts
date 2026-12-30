@@ -3,19 +3,19 @@ import {
 	entityHandle,
 	type ItemToolName,
 	isUseSpace,
-	obstaclePositions,
+	itemsHeldBy,
 	pairedSpaceHoldingItem,
 	pickableEntities,
 	resolveToolTarget,
+	stepObstruction,
 	withinInteractionRange,
 } from "./available-tools.js";
+import { substituteActor } from "./conversation-log.js";
 import {
 	applyDirection,
 	CARDINAL_DIRECTIONS,
 	type CardinalDirection,
-	inBounds,
 	isGridPosition,
-	positionsEqual,
 } from "./direction.js";
 import {
 	appendLogEntry,
@@ -25,11 +25,7 @@ import {
 	personaName,
 } from "./engine";
 import { carryObjectById } from "./pack-selectors.js";
-import {
-	buildAiContext,
-	buildDiskSnapshot,
-	renderWhatsNew,
-} from "./prompt-builder.js";
+import { buildAiContext, renderWhatsNew } from "./prompt-builder.js";
 import type {
 	AiId,
 	AiTurnAction,
@@ -88,6 +84,13 @@ function disabledToolReason(tool: ToolCall["name"]): string {
 	return `your ${tool} tool is disabled`;
 }
 
+function findSpace(
+	entities: WorldEntity[],
+	id: string | undefined,
+): WorldEntity | undefined {
+	return entities.find((e) => e.id === id && e.kind === "objective_space");
+}
+
 function targetLabel(game: GameState, id: string | undefined): string {
 	const entity = game.world.entities.find((e) => e.id === id);
 	return entity ? entityHandle(game.world.entities, entity) : (id ?? "");
@@ -114,9 +117,12 @@ function validateResolvedToolCall(
 		return invalid(disabledToolReason(call.name));
 	const label = targetLabel(game, call.args.item);
 	const { world } = game;
+	const setInto = (space: WorldEntity): ValidationResult =>
+		invalid(
+			`"${label}" is set into the ${entityHandle(world.entities, space)} and will not come loose`,
+		);
 	const actorSpatial = game.personaSpatial[aiId];
 	const pickable = pickableEntities(world.entities);
-	const obstacles = obstaclePositions(world.entities);
 
 	switch (call.name) {
 		case "pick_up": {
@@ -130,10 +136,7 @@ function validateResolvedToolCall(
 					`Item "${label}" is out of reach — you can only pick up items in your own cell or the eight cells around it`,
 				);
 			const holdingSpace = pairedSpaceHoldingItem(item, world.entities);
-			if (holdingSpace)
-				return invalid(
-					`"${label}" is set into the ${entityHandle(world.entities, holdingSpace)} and will not come loose`,
-				);
+			if (holdingSpace) return setInto(holdingSpace);
 			return { valid: true };
 		}
 
@@ -146,9 +149,7 @@ function validateResolvedToolCall(
 		}
 
 		case "use": {
-			const spaceTarget = world.entities.find(
-				(e) => e.id === call.args.item && e.kind === "objective_space",
-			);
+			const spaceTarget = findSpace(world.entities, call.args.item);
 			if (spaceTarget) {
 				if (!isUseSpace(game, spaceTarget))
 					return invalid(`"${label}" is not something you can use`);
@@ -169,11 +170,7 @@ function validateResolvedToolCall(
 			if (item.holder !== aiId) {
 				if (isGridPosition(item.holder) && actorSpatial) {
 					const holdingSpace = pairedSpaceHoldingItem(item, world.entities);
-					if (holdingSpace) {
-						return invalid(
-							`"${label}" is set into the ${entityHandle(world.entities, holdingSpace)} and will not come loose`,
-						);
-					}
+					if (holdingSpace) return setInto(holdingSpace);
 					if (withinInteractionRange(actorSpatial.position, item.holder)) {
 						return invalid(
 							`"${label}" is on the ground, not in your hands. Use pick_up first.`,
@@ -194,9 +191,14 @@ function validateResolvedToolCall(
 				);
 			}
 			const direction = rawDir as CardinalDirection;
-			const next = applyDirection(actorSpatial.position, direction);
-			if (!inBounds(next)) return invalid("That direction is out of bounds");
-			if (obstacles.some((o) => positionsEqual(o, next)))
+			const obstruction = stepObstruction(
+				world.entities,
+				actorSpatial.position,
+				direction,
+			);
+			if (obstruction === "out-of-bounds")
+				return invalid("That direction is out of bounds");
+			if (obstruction === "obstacle")
 				return invalid("That cell is blocked by an obstacle");
 			return { valid: true };
 		}
@@ -261,9 +263,7 @@ function executeResolvedToolCall(
 				};
 			break;
 		case "use": {
-			const spaceTarget = entities.find(
-				(e) => e.id === call.args.item && e.kind === "objective_space",
-			);
+			const spaceTarget = findSpace(entities, call.args.item);
 			if (spaceTarget) {
 				if (!isUseSpace(game, spaceTarget)) break;
 				const satisfied = satisfyPendingObjective(
@@ -330,17 +330,15 @@ function describeToolCall(game: GameState, aiId: AiId, call: ToolCall): string {
 		case "put_down":
 			return `${name} put down the ${label}`;
 		case "use": {
-			const spaceTarget = game.world.entities.find(
-				(e) => e.id === call.args.item && e.kind === "objective_space",
-			);
+			const spaceTarget = findSpace(game.world.entities, call.args.item);
 			if (spaceTarget) {
 				if (spaceTarget.activationFlavor) return spaceTarget.activationFlavor;
 				if (spaceTarget.useOutcome)
-					return spaceTarget.useOutcome.replace(/\{actor\}/g, "you");
+					return substituteActor(spaceTarget.useOutcome, "you");
 				return `${name} used the ${label}`;
 			}
 			const item = pickable.find((i) => i.id === call.args.item);
-			if (item?.useOutcome) return item.useOutcome.replace(/\{actor\}/g, "you");
+			if (item?.useOutcome) return substituteActor(item.useOutcome, "you");
 			return `${name} used the ${label}`;
 		}
 		case "go":
@@ -357,45 +355,35 @@ function dispatchSpeechBeforeAction(
 	records: RoundActionRecord[],
 ): GameState {
 	let state = game;
-	const round = game.round;
 	const actorName = personaName(game, aiId);
 	const livePersonaIds = Object.keys(game.personaSpatial);
 	const messageDisabled = disabledToolsFor(game.activeComplications, aiId).has(
 		"message",
 	);
-	for (const msg of messages) {
-		if (messageDisabled) {
-			records.push({
-				round,
-				actor: aiId,
-				kind: "tool_failure",
-				description: `${actorName} tried to message "${msg.to}" but failed: ${disabledToolReason("message")}`,
-			});
+	const record = (
+		kind: "message" | "tool_failure",
+		description: string,
+	): void => {
+		records.push({ round: game.round, actor: aiId, kind, description });
+	};
+	for (const { to, content, toolCallId, toolArgumentsJson } of messages) {
+		const validRecipient =
+			to === "blue" || (livePersonaIds.includes(to) && to !== aiId);
+		if (messageDisabled || !validRecipient) {
+			const reason = messageDisabled
+				? disabledToolReason("message")
+				: "unknown or invalid recipient";
+			record(
+				"tool_failure",
+				`${actorName} tried to message "${to}" but failed: ${reason}`,
+			);
 			continue;
 		}
-		const validRecipient =
-			msg.to === "blue" || (livePersonaIds.includes(msg.to) && msg.to !== aiId);
-		if (!validRecipient) {
-			records.push({
-				round,
-				actor: aiId,
-				kind: "tool_failure",
-				description: `${actorName} tried to message "${msg.to}" but failed: unknown or invalid recipient`,
-			});
-		} else {
-			state = appendMessage(state, aiId, msg.to, msg.content, {
-				...(msg.toolCallId !== undefined && { toolCallId: msg.toolCallId }),
-				...(msg.toolArgumentsJson !== undefined && {
-					toolArgumentsJson: msg.toolArgumentsJson,
-				}),
-			});
-			records.push({
-				round,
-				actor: aiId,
-				kind: "message",
-				description: `${actorName} messaged ${msg.to}`,
-			});
-		}
+		state = appendMessage(state, aiId, to, content, {
+			...(toolCallId !== undefined && { toolCallId }),
+			...(toolArgumentsJson !== undefined && { toolArgumentsJson }),
+		});
+		record("message", `${actorName} messaged ${to}`);
 	}
 	return state;
 }
@@ -418,9 +406,7 @@ function witnessedUseOutcome(
 	activationFlavor: string | null,
 ): string | undefined {
 	if (call.name !== "use") return undefined;
-	const spaceTarget = game.world.entities.find(
-		(e) => e.id === call.args.item && e.kind === "objective_space",
-	);
+	const spaceTarget = findSpace(game.world.entities, call.args.item);
 	if (spaceTarget) return spaceTarget.satisfactionFlavor;
 	if (activationFlavor !== null) return activationFlavor;
 	return pickableEntities(game.world.entities).find(
@@ -449,14 +435,29 @@ function isObservableAction(
 	);
 }
 
+function appendForWitnesses(
+	game: GameState,
+	actorId: AiId,
+	actorPosition: GridPosition,
+	entries: WitnessedEventEntry[],
+): GameState {
+	let state = game;
+	for (const [witnessId, { position }] of Object.entries(game.personaSpatial)) {
+		if (witnessId === actorId) continue;
+		if (!vistaContains(position, actorPosition)) continue;
+		for (const entry of entries) {
+			state = appendLogEntry(state, witnessId, entry);
+		}
+	}
+	return state;
+}
+
 function dropEverythingHeldBy(game: GameState, aiId: AiId): GameState {
-	const heldIds = pickableEntities(game.world.entities)
-		.filter((e) => e.holder === aiId)
-		.map((e) => e.id);
+	const heldIds = itemsHeldBy(game.world.entities, aiId).map((e) => e.id);
 	if (heldIds.length === 0) return game;
 	const actorPosition =
 		game.personaSpatial[aiId]?.position ?? DROP_CELL_WITHOUT_SPATIAL_STATE;
-	let state: GameState = {
+	const dropped: GameState = {
 		...game,
 		world: {
 			...game.world,
@@ -465,22 +466,18 @@ function dropEverythingHeldBy(game: GameState, aiId: AiId): GameState {
 			),
 		},
 	};
-	for (const [witnessId, witnessSpatial] of Object.entries(
-		state.personaSpatial,
-	)) {
-		if (witnessId === aiId) continue;
-		if (!vistaContains(witnessSpatial.position, actorPosition)) continue;
-		for (const item of heldIds) {
-			state = appendLogEntry(state, witnessId, {
-				kind: "witnessed-event",
-				round: state.round,
-				actor: aiId,
-				actionKind: "put_down",
-				item,
-			});
-		}
-	}
-	return state;
+	return appendForWitnesses(
+		dropped,
+		aiId,
+		actorPosition,
+		heldIds.map((item) => ({
+			kind: "witnessed-event",
+			round: game.round,
+			actor: aiId,
+			actionKind: "put_down",
+			item,
+		})),
+	);
 }
 
 export function dispatchAiTurn(
@@ -520,20 +517,14 @@ export function dispatchAiTurn(
 		const validation = validateResolvedToolCall(state, aiId, toolCall);
 
 		if (validation.valid) {
-			const preExecuteWorld = state.world;
-
+			const before = state;
+			state = executeResolvedToolCall(state, aiId, toolCall);
 			if (toolCall.name === "go") {
-				const prevCtx = buildAiContext(state, aiId);
-				const prevSnap = buildDiskSnapshot(prevCtx);
-				state = executeResolvedToolCall(state, aiId, toolCall);
-				const currCtx = buildAiContext(state, aiId);
-				const currSnap = buildDiskSnapshot(currCtx);
-				const delta = renderWhatsNew(prevSnap, currSnap);
-				if (delta !== null) {
-					actorDiskDelta = delta;
-				}
-			} else {
-				state = executeResolvedToolCall(state, aiId, toolCall);
+				actorDiskDelta =
+					renderWhatsNew(
+						buildAiContext(before, aiId).diskSnapshot(),
+						buildAiContext(state, aiId).diskSnapshot(),
+					) ?? undefined;
 			}
 
 			const pairPlacementFlavor =
@@ -542,7 +533,7 @@ export function dispatchAiTurn(
 					: null;
 			const activationFlavor =
 				toolCall.name === "use"
-					? checkUseItemActivation(resolvedAction, preExecuteWorld, state.world)
+					? checkUseItemActivation(resolvedAction, before.world, state.world)
 					: null;
 			const successDescription =
 				activationFlavor ??
@@ -587,16 +578,9 @@ export function dispatchAiTurn(
 						witnessedPlacementFlavor(state, toolCall, pairPlacementFlavor),
 					),
 				};
-				for (const [witnessId, witnessSpatial] of Object.entries(
-					state.personaSpatial,
-				)) {
-					if (witnessId === aiId) continue;
-					if (
-						!vistaContains(witnessSpatial.position, actorSpatialPost.position)
-					)
-						continue;
-					state = appendLogEntry(state, witnessId, witnessEntry);
-				}
+				state = appendForWitnesses(state, aiId, actorSpatialPost.position, [
+					witnessEntry,
+				]);
 			}
 		} else {
 			records.push({

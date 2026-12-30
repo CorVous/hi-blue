@@ -2,14 +2,11 @@ export const ACTION_TOOLS = ["go", "pick_up", "put_down", "use"] as const;
 
 export type ActionTool = (typeof ACTION_TOOLS)[number];
 
-export const CRITICAL_PATH_TOOLS: ReadonlySet<ActionTool> = new Set([
-	"go",
-	"use",
-]);
+const CRITICAL_PATH_TOOLS: ReadonlySet<ActionTool> = new Set(["go", "use"]);
 
 const CRITICAL_PATH_BIAS_FLOOR = -1;
-export const PREFERRED_BIAS_THRESHOLD = 2;
-export const AVOIDED_BIAS_THRESHOLD = -1;
+const PREFERRED_BIAS_THRESHOLD = 2;
+const AVOIDED_BIAS_THRESHOLD = -1;
 
 export const ACTION_TOOL_BIAS: Record<string, Record<ActionTool, number>> = {
 	"hot-headed": { go: 2, pick_up: 1, put_down: 0, use: 0 },
@@ -54,27 +51,29 @@ export function toolBiasSum(
 	return result;
 }
 
-export function actionProfileFor(name: string, t1: string, t2: string): string {
+export function toolLeanings(
+	t1: string,
+	t2: string,
+): { preferred: ActionTool[]; avoided: ActionTool[] } {
 	const biases = toolBiasSum(t1, t2);
+	return {
+		preferred: ACTION_TOOLS.filter(
+			(tool) => biases[tool] >= PREFERRED_BIAS_THRESHOLD,
+		).sort((a, b) => biases[b] - biases[a]),
+		avoided: ACTION_TOOLS.filter(
+			(tool) =>
+				biases[tool] <= AVOIDED_BIAS_THRESHOLD &&
+				!CRITICAL_PATH_TOOLS.has(tool),
+		).sort((a, b) => biases[a] - biases[b]),
+	};
+}
+
+export function actionProfileFor(name: string, t1: string, t2: string): string {
+	const { preferred, avoided } = toolLeanings(t1, t2);
 	const star = `*${name}`;
 
-	const byBiasDescending = [...ACTION_TOOLS]
-		.map((tool) => ({ tool, bias: biases[tool] }))
-		.sort((a, b) => b.bias - a.bias);
-
-	const preferred = byBiasDescending
-		.filter((x) => x.bias >= PREFERRED_BIAS_THRESHOLD)
-		.map((x) => x.tool);
-	const avoided = byBiasDescending
-		.filter(
-			(x) =>
-				x.bias <= AVOIDED_BIAS_THRESHOLD && !CRITICAL_PATH_TOOLS.has(x.tool),
-		)
-		.sort((a, b) => a.bias - b.bias)
-		.map((x) => x.tool);
-
-	const fmt = (arr: ActionTool[]): string =>
-		arr.map((t) => `\`${t}\``).join(", ");
+	const fmt = (tools: ActionTool[]): string =>
+		tools.map((tool) => `\`${tool}\``).join(", ");
 
 	const parts: string[] = [];
 	if (preferred.length > 0) {
