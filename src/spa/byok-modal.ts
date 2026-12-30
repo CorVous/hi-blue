@@ -1,3 +1,4 @@
+import { OPENROUTER_API_URL } from "../model.js";
 import { isDevHost } from "./dev-host.js";
 import {
 	OPENROUTER_KEY_STORAGE_KEY,
@@ -42,7 +43,7 @@ async function requestKeyValidation(
 ): Promise<ValidationResult> {
 	let response: Response;
 	try {
-		response = await fetchImpl("https://openrouter.ai/api/v1/auth/key", {
+		response = await fetchImpl(`${OPENROUTER_API_URL}/auth/key`, {
 			headers: { Authorization: `Bearer ${key}` },
 			signal,
 		});
@@ -116,11 +117,6 @@ const STORE_FAILED_MESSAGE =
 const CLEAR_FAILED_MESSAGE =
 	"Couldn't clear the key: this browser blocked its storage.";
 
-function removeKeyAndMeta(): void {
-	localStorage.removeItem(OPENROUTER_KEY_STORAGE_KEY);
-	localStorage.removeItem(LOCALSTORAGE_META_KEY);
-}
-
 function readStoredItemOrNull(storageKey: string): string | null {
 	try {
 		return localStorage.getItem(storageKey);
@@ -152,7 +148,8 @@ export function writeKeyAndMeta(key: string, meta: KeyMeta): boolean {
 
 export function clearKey(): boolean {
 	try {
-		removeKeyAndMeta();
+		localStorage.removeItem(OPENROUTER_KEY_STORAGE_KEY);
+		localStorage.removeItem(LOCALSTORAGE_META_KEY);
 		return true;
 	} catch {
 		return false;
@@ -182,81 +179,72 @@ function getEl<T extends HTMLElement>(id: string): T | null {
 	return document.getElementById(id) as T | null;
 }
 
-function renderModalState(): void {
-	const dialog = getEl<HTMLDialogElement>("byok-dialog");
-	if (!dialog) return;
+function setStatus(text: string): void {
+	const statusEl = getEl("byok-status");
+	if (statusEl) statusEl.textContent = text;
+}
 
+function closeDialog(): void {
+	getEl<HTMLDialogElement>("byok-dialog")?.close();
+}
+
+function setButtonHidden(id: string, hidden: boolean): void {
+	const btn = getEl(id);
+	if (btn) btn.hidden = hidden;
+}
+
+function showControlsFor(mode: "key-entry" | "stored-key"): void {
+	const keyIsStored = mode === "stored-key";
+	setButtonHidden("byok-validate-save", keyIsStored);
+	setButtonHidden("byok-save-unverified", true);
+	setButtonHidden("byok-revalidate", !keyIsStored);
+	setButtonHidden("byok-replace", !keyIsStored);
+	setButtonHidden("byok-clear", !keyIsStored);
+}
+
+function renderModalState(): void {
 	const modeLine = getEl("byok-mode-line");
 	const keyInput = getEl<HTMLInputElement>("byok-key-input");
-	const statusEl = getEl("byok-status");
-	const validateSaveBtn = getEl("byok-validate-save");
-	const saveUnverifiedBtn = getEl("byok-save-unverified");
-	const revalidateBtn = getEl("byok-revalidate");
-	const replaceBtn = getEl("byok-replace");
-	const clearBtn = getEl("byok-clear");
-
-	if (!modeLine || !keyInput || !statusEl) return;
+	if (!modeLine || !keyInput) return;
 
 	const buildInfo = getEl("byok-build-info");
-	if (buildInfo) {
-		if (isDevHost()) {
-			buildInfo.textContent = `Commit ${__COMMIT_SHA__}`;
-			buildInfo.hidden = false;
-		}
+	if (buildInfo && isDevHost()) {
+		buildInfo.textContent = `Commit ${__COMMIT_SHA__}`;
+		buildInfo.hidden = false;
 	}
 
-	const key = readKey();
-	const meta = readMeta();
-
-	statusEl.textContent = "";
+	setStatus("");
 	keyAwaitingUnverifiedSave = null;
 
-	if (key) {
-		if (meta?.validatedAt) {
-			const rel = formatRelativeTime(meta.validatedAt, Date.now());
-			modeLine.textContent = `Currently using your key (validated ${rel})`;
-		} else {
-			modeLine.textContent = "Currently using your key (not validated)";
-		}
-
-		const suffix = meta?.keySuffix ?? key.slice(-4);
-		keyInput.value = `sk-or-v1-••••${suffix}`;
-		keyInput.setAttribute("readonly", "");
-
-		if (validateSaveBtn) validateSaveBtn.hidden = true;
-		if (saveUnverifiedBtn) saveUnverifiedBtn.hidden = true;
-		if (revalidateBtn) revalidateBtn.hidden = false;
-		if (replaceBtn) replaceBtn.hidden = false;
-		if (clearBtn) clearBtn.hidden = false;
-	} else {
+	const key = readKey();
+	if (!key) {
 		modeLine.textContent =
 			"Currently using the free tier (limited daily messages)";
 		showKeyEntryControls(keyInput);
+		return;
 	}
+
+	const meta = readMeta();
+	const validation = meta?.validatedAt
+		? `validated ${formatRelativeTime(meta.validatedAt, Date.now())}`
+		: "not validated";
+	modeLine.textContent = `Currently using your key (${validation})`;
+	keyInput.value = `sk-or-v1-••••${meta?.keySuffix ?? key.slice(-4)}`;
+	keyInput.setAttribute("readonly", "");
+	showControlsFor("stored-key");
 }
 
 function showKeyEntryControls(keyInput: HTMLInputElement): void {
 	keyInput.value = "";
 	keyInput.removeAttribute("readonly");
-
-	const validateSaveBtn = getEl("byok-validate-save");
-	const saveUnverifiedBtn = getEl("byok-save-unverified");
-	const revalidateBtn = getEl("byok-revalidate");
-	const replaceBtn = getEl("byok-replace");
-	const clearBtn = getEl("byok-clear");
-	if (validateSaveBtn) validateSaveBtn.hidden = false;
-	if (saveUnverifiedBtn) saveUnverifiedBtn.hidden = true;
-	if (revalidateBtn) revalidateBtn.hidden = true;
-	if (replaceBtn) replaceBtn.hidden = true;
-	if (clearBtn) clearBtn.hidden = true;
+	showControlsFor("key-entry");
 }
 
 async function runExclusiveValidation(
 	validation: () => Promise<void>,
 ): Promise<void> {
 	if (validationInFlight) {
-		const statusEl = getEl("byok-status");
-		if (statusEl) statusEl.textContent = "Validation in progress…";
+		setStatus("Validation in progress…");
 		return;
 	}
 	validationInFlight = true;
@@ -275,153 +263,98 @@ export function openByokModal(): void {
 	dialog.showModal();
 }
 
-export function initByokModal(): void {
-	const cogBtn = getEl("byok-cog");
-	if (!cogBtn) return;
-
-	cogBtn.addEventListener("click", () => {
-		openByokModal();
-	});
-
-	const closeBtn = getEl("byok-close");
-	if (closeBtn) {
-		closeBtn.addEventListener("click", () => {
-			const dialog = getEl<HTMLDialogElement>("byok-dialog");
-			dialog?.close();
-		});
-	}
-
-	const validateSaveBtn = getEl("byok-validate-save");
-	if (validateSaveBtn) {
-		validateSaveBtn.addEventListener("click", () =>
-			runExclusiveValidation(async () => {
-				const keyInput = getEl<HTMLInputElement>("byok-key-input");
-				const statusEl = getEl("byok-status");
-				const saveUnverifiedBtn = getEl("byok-save-unverified");
-				if (!keyInput || !statusEl) return;
-
-				const key = keyInput.value.trim();
-				if (!key) {
-					statusEl.textContent = "Please enter an API key.";
-					return;
-				}
-
-				statusEl.textContent = "Validating…";
-				keyAwaitingUnverifiedSave = null;
-				if (saveUnverifiedBtn) saveUnverifiedBtn.hidden = true;
-
-				const result = await validateOpenRouterKey(key);
-				handleValidationResult({ result, key, statusEl, saveUnverifiedBtn });
-			}),
-		);
-	}
-
-	const saveUnverifiedBtn = getEl("byok-save-unverified");
-	if (saveUnverifiedBtn) {
-		saveUnverifiedBtn.addEventListener("click", () => {
-			const key = keyAwaitingUnverifiedSave;
-			if (!key) return;
-			const keySuffix = key.slice(-4);
-			const stored = writeKeyAndMeta(key, {
-				validatedAt: "",
-				status: "unverified",
-				keySuffix,
-			});
-			if (!stored) {
-				const statusEl = getEl("byok-status");
-				if (statusEl) statusEl.textContent = STORE_FAILED_MESSAGE;
-				return;
-			}
-			keyAwaitingUnverifiedSave = null;
-			const dialog = getEl<HTMLDialogElement>("byok-dialog");
-			dialog?.close();
-		});
-	}
-
-	const revalidateBtn = getEl("byok-revalidate");
-	if (revalidateBtn) {
-		revalidateBtn.addEventListener("click", () =>
-			runExclusiveValidation(async () => {
-				const statusEl = getEl("byok-status");
-				const saveUnverifiedBtn = getEl("byok-save-unverified");
-				const storedKey = readKey();
-				if (!statusEl || !storedKey) return;
-
-				statusEl.textContent = "Validating…";
-				keyAwaitingUnverifiedSave = null;
-				const result = await validateOpenRouterKey(storedKey);
-				handleValidationResult({
-					result,
-					key: storedKey,
-					statusEl,
-					saveUnverifiedBtn,
-				});
-			}),
-		);
-	}
-
-	const replaceBtn = getEl("byok-replace");
-	if (replaceBtn) {
-		replaceBtn.addEventListener("click", () => {
-			const keyInput = getEl<HTMLInputElement>("byok-key-input");
-			if (!keyInput) return;
-			keyAwaitingUnverifiedSave = null;
-			showKeyEntryControls(keyInput);
-			keyInput.focus();
-		});
-	}
-
-	const clearBtn = getEl("byok-clear");
-	if (clearBtn) {
-		clearBtn.addEventListener("click", () => {
-			if (!clearKey()) {
-				const statusEl = getEl("byok-status");
-				if (statusEl) statusEl.textContent = CLEAR_FAILED_MESSAGE;
-				return;
-			}
-			const dialog = getEl<HTMLDialogElement>("byok-dialog");
-			dialog?.close();
-		});
-	}
+function onClick(id: string, handler: () => void): void {
+	getEl(id)?.addEventListener("click", handler);
 }
 
-function handleValidationResult({
-	result,
-	key,
-	statusEl,
-	saveUnverifiedBtn,
-}: {
-	result: ValidationResult;
-	key: string;
-	statusEl: HTMLElement;
-	saveUnverifiedBtn: HTMLElement | null;
-}): void {
-	if (result.kind === "validated") {
-		const keySuffix = key.slice(-4);
-		const stored = writeKeyAndMeta(key, {
-			validatedAt: new Date().toISOString(),
-			status: "validated",
-			keySuffix,
-		});
-		if (!stored) {
-			statusEl.textContent = STORE_FAILED_MESSAGE;
+export function initByokModal(): void {
+	onClick("byok-cog", openByokModal);
+	onClick("byok-close", closeDialog);
+	onClick("byok-validate-save", () => {
+		void runExclusiveValidation(validateTypedKey);
+	});
+	onClick("byok-save-unverified", saveUnverifiedKey);
+	onClick("byok-revalidate", () => {
+		void runExclusiveValidation(revalidateStoredKey);
+	});
+	onClick("byok-replace", () => {
+		const keyInput = getEl<HTMLInputElement>("byok-key-input");
+		if (!keyInput) return;
+		keyAwaitingUnverifiedSave = null;
+		showKeyEntryControls(keyInput);
+		keyInput.focus();
+	});
+	onClick("byok-clear", () => {
+		if (clearKey()) closeDialog();
+		else setStatus(CLEAR_FAILED_MESSAGE);
+	});
+}
+
+async function validateTypedKey(): Promise<void> {
+	const key = getEl<HTMLInputElement>("byok-key-input")?.value.trim();
+	if (!key) {
+		setStatus("Please enter an API key.");
+		return;
+	}
+	setButtonHidden("byok-save-unverified", true);
+	await validateAndStore(key);
+}
+
+async function revalidateStoredKey(): Promise<void> {
+	const key = readKey();
+	if (key) await validateAndStore(key);
+}
+
+async function validateAndStore(key: string): Promise<void> {
+	setStatus("Validating…");
+	keyAwaitingUnverifiedSave = null;
+	handleValidationResult(await validateOpenRouterKey(key), key);
+}
+
+function storeKey(key: string, status: KeyMeta["status"]): boolean {
+	const stored = writeKeyAndMeta(key, {
+		validatedAt: status === "validated" ? new Date().toISOString() : "",
+		status,
+		keySuffix: key.slice(-4),
+	});
+	if (!stored) setStatus(STORE_FAILED_MESSAGE);
+	return stored;
+}
+
+function saveUnverifiedKey(): void {
+	const key = keyAwaitingUnverifiedSave;
+	if (!key || !storeKey(key, "unverified")) return;
+	keyAwaitingUnverifiedSave = null;
+	closeDialog();
+}
+
+function handleValidationResult(result: ValidationResult, key: string): void {
+	switch (result.kind) {
+		case "validated":
+			if (!storeKey(key, "validated")) return;
+			renderModalState();
+			setStatus("Key validated.");
 			return;
-		}
-		renderModalState();
-		statusEl.textContent = "Key validated.";
-	} else if (result.kind === "rejected-401") {
-		statusEl.textContent =
-			"That key didn't authenticate. Double-check you copied the whole thing — OpenRouter keys start with sk-or-v1-...";
-	} else if (result.kind === "rejected-402") {
-		statusEl.textContent =
-			"Key works, but the OpenRouter account is out of credit. Top it up at openrouter.ai and try again.";
-	} else if (result.kind === "network-or-5xx") {
-		const statusStr =
-			result.status !== null ? String(result.status) : "unknown";
-		statusEl.textContent = `Couldn't reach OpenRouter to verify (got ${statusStr}). Save anyway?`;
-		keyAwaitingUnverifiedSave = key;
-		if (saveUnverifiedBtn) saveUnverifiedBtn.hidden = false;
-	} else if (result.kind === "rejected-other") {
-		statusEl.textContent = `OpenRouter rejected the validation (status ${result.status}). Check the key and try again.`;
+		case "rejected-401":
+			setStatus(
+				"That key didn't authenticate. Double-check you copied the whole thing — OpenRouter keys start with sk-or-v1-...",
+			);
+			return;
+		case "rejected-402":
+			setStatus(
+				"Key works, but the OpenRouter account is out of credit. Top it up at openrouter.ai and try again.",
+			);
+			return;
+		case "network-or-5xx":
+			setStatus(
+				`Couldn't reach OpenRouter to verify (got ${result.status ?? "unknown"}). Save anyway?`,
+			);
+			keyAwaitingUnverifiedSave = key;
+			setButtonHidden("byok-save-unverified", false);
+			return;
+		case "rejected-other":
+			setStatus(
+				`OpenRouter rejected the validation (status ${result.status}). Check the key and try again.`,
+			);
 	}
 }

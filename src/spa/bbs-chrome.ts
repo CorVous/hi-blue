@@ -1,4 +1,5 @@
 import type { AiPersona } from "./game/types";
+import { buildSpan } from "./views/dom.js";
 
 const RELEASE_VERSION: string | null =
 	typeof __RELEASE_VERSION__ !== "undefined" ? __RELEASE_VERSION__ : null;
@@ -28,9 +29,9 @@ const BANNER_ROWS: ReadonlyArray<BannerRow> = [
 	["   ██╔══██║██║╚════╝", "██╔══██╗██║     ██║   ██║██╔══╝  ", ""],
 	["   ██║  ██║██║      ", "██████╔╝███████╗╚██████╔╝███████╗", VERSION_SUFFIX],
 	["   ╚═╝  ╚═╝╚═╝      ", "╚═════╝ ╚══════╝ ╚═════╝ ╚══════╝", ""],
-] as const;
+];
 
-export const BANNER: string = (() => {
+const BANNER: string = (() => {
 	const len = (s: string): number => [...s].length;
 	const lineLen = (row: BannerRow): number =>
 		len(row[0]) + len(row[1]) + len(row[2]);
@@ -46,28 +47,20 @@ export const BANNER: string = (() => {
 	return [top, ...body, bot].join("\n");
 })();
 
-const FILL_THIN = "─".repeat(400);
-const FILL_HEAVY = "═".repeat(400);
-const SIDE_THIN = `${"│\n".repeat(200)}`;
-const SIDE_HEAVY = `${"║\n".repeat(200)}`;
+const PANEL_BORDER_GLYPHS: Record<string, string> = {
+	".brow-fill-thin": "─".repeat(400),
+	".brow-fill-heavy": "═".repeat(400),
+	".side-thin": "│\n".repeat(200),
+	".side-heavy": "║\n".repeat(200),
+};
 
 export function initPanelChrome(panel: HTMLElement, persona: AiPersona): void {
-	const label = `*${persona.name}`;
-
-	for (const el of panel.querySelectorAll<HTMLElement>(".panel-name")) {
-		el.textContent = label;
-	}
-	for (const el of panel.querySelectorAll<HTMLElement>(".brow-fill-thin")) {
-		el.textContent = FILL_THIN;
-	}
-	for (const el of panel.querySelectorAll<HTMLElement>(".brow-fill-heavy")) {
-		el.textContent = FILL_HEAVY;
-	}
-	for (const el of panel.querySelectorAll<HTMLElement>(".side-thin")) {
-		el.textContent = SIDE_THIN;
-	}
-	for (const el of panel.querySelectorAll<HTMLElement>(".side-heavy")) {
-		el.textContent = SIDE_HEAVY;
+	const textBySelector = {
+		".panel-name": `*${persona.name}`,
+		...PANEL_BORDER_GLYPHS,
+	};
+	for (const [selector, text] of Object.entries(textBySelector)) {
+		for (const el of panel.querySelectorAll(selector)) el.textContent = text;
 	}
 
 	const transcript = panel.querySelector<HTMLElement>(".transcript");
@@ -80,30 +73,17 @@ export interface TopInfoInputs {
 	turn: number;
 }
 
-function formatTopInfoLeft(i: TopInfoInputs): string {
-	const epoch = `${String(i.epoch).padStart(2, "0")}`;
-	const turn = String(i.turn).padStart(1, "0");
-	return `SESSION ${i.sessionId} · EPOCH ${epoch} · TURN ${turn}`;
+function twoDigits(n: number): string {
+	return String(n).padStart(2, "0");
 }
 
-export function renderTopInfoLeft(el: HTMLElement, i: TopInfoInputs): void {
-	el.textContent = formatTopInfoLeft(i);
+function topInfoDesktopText({ sessionId, epoch, turn }: TopInfoInputs): string {
+	return `SESSION ${sessionId} · EPOCH ${twoDigits(epoch)} · TURN ${turn}`;
 }
 
-export function formatTopInfoMobile(i: TopInfoInputs): string {
-	const epoch = `${String(i.epoch).padStart(2, "0")}`;
-	return `${i.sessionId} · EPC ${epoch} · TRN ${i.turn}`;
+function topInfoMobileText({ sessionId, epoch, turn }: TopInfoInputs): string {
+	return `${sessionId} · EPC ${twoDigits(epoch)} · TRN ${turn}`;
 }
-
-const TOPINFO_RIGHT_OK_TEXT = "● connection stable";
-const TOPINFO_RIGHT_LOADING_TEXT = "● loading daemons";
-const TOPINFO_RIGHT_GENERATING_TEXT = "● generating room";
-const TOPINFO_RIGHT_UNSTABLE_TEXT = "● connection unstable";
-
-const TOPINFO_MOBILE_OK_TEXT = "● stable";
-const TOPINFO_MOBILE_LOADING_TEXT = "● loading";
-const TOPINFO_MOBILE_GENERATING_TEXT = "● generating";
-const TOPINFO_MOBILE_UNSTABLE_TEXT = "● unstable";
 
 export type LoadState =
 	| "loading-daemons"
@@ -111,57 +91,57 @@ export type LoadState =
 	| "stable"
 	| "unstable";
 
-export interface LoadStateStatus {
+interface ConnectionStatus {
 	desktop: string;
 	mobile: string;
 	cls: "err" | "warn" | "ok";
 }
 
-export function topInfoStatus(state: LoadState): LoadStateStatus {
-	switch (state) {
-		case "loading-daemons":
-			return {
-				desktop: TOPINFO_RIGHT_LOADING_TEXT,
-				mobile: TOPINFO_MOBILE_LOADING_TEXT,
-				cls: "err",
-			};
-		case "generating-room":
-			return {
-				desktop: TOPINFO_RIGHT_GENERATING_TEXT,
-				mobile: TOPINFO_MOBILE_GENERATING_TEXT,
-				cls: "warn",
-			};
-		case "unstable":
-			return {
-				desktop: TOPINFO_RIGHT_UNSTABLE_TEXT,
-				mobile: TOPINFO_MOBILE_UNSTABLE_TEXT,
-				cls: "warn",
-			};
-		case "stable":
-			return {
-				desktop: TOPINFO_RIGHT_OK_TEXT,
-				mobile: TOPINFO_MOBILE_OK_TEXT,
-				cls: "ok",
-			};
-	}
-}
+const CONNECTION_STATUS: Record<LoadState, ConnectionStatus> = {
+	"loading-daemons": {
+		desktop: "● loading daemons",
+		mobile: "● loading",
+		cls: "err",
+	},
+	"generating-room": {
+		desktop: "● generating room",
+		mobile: "● generating",
+		cls: "warn",
+	},
+	stable: { desktop: "● connection stable", mobile: "● stable", cls: "ok" },
+	unstable: {
+		desktop: "● connection unstable",
+		mobile: "● unstable",
+		cls: "warn",
+	},
+};
 
 export function paintBanner(doc: Document): void {
 	const el = doc.querySelector<HTMLElement>("#banner");
 	if (el && !el.innerHTML) el.innerHTML = BANNER;
 }
 
-export function paintTopInfo(doc: Document, inputs: TopInfoInputs): void {
-	const left = doc.querySelector<HTMLElement>("#topinfo-left");
-	const right = doc.querySelector<HTMLElement>("#topinfo-right");
-	const mobile = doc.querySelector<HTMLElement>("#topinfo-mobile");
-	if (left) left.textContent = formatTopInfoLeft(inputs);
-	if (right) {
-		right.textContent = "";
-		const okSpan = doc.createElement("span");
-		okSpan.className = "ok";
-		okSpan.textContent = TOPINFO_RIGHT_OK_TEXT;
-		right.appendChild(okSpan);
-	}
-	if (mobile) mobile.textContent = formatTopInfoMobile(inputs);
+export function paintTopInfo(
+	doc: Document,
+	inputs: TopInfoInputs,
+	state: LoadState,
+): void {
+	const { cls, desktop } = CONNECTION_STATUS[state];
+	const left = doc.querySelector("#topinfo-left");
+	const mobile = doc.querySelector("#topinfo-mobile");
+	if (left) left.textContent = topInfoDesktopText(inputs);
+	doc
+		.querySelector("#topinfo-right")
+		?.replaceChildren(buildSpan(doc, cls, desktop));
+	if (mobile) mobile.textContent = topInfoMobileText(inputs);
+}
+
+export function paintMobileConnectionStatus(
+	doc: Document,
+	state: LoadState,
+): void {
+	const { cls, mobile } = CONNECTION_STATUS[state];
+	doc
+		.querySelector("#topinfo-mobile-status")
+		?.replaceChildren(buildSpan(doc, cls, ` ${mobile}`));
 }

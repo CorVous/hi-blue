@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { makeFreshGame } from "../persistence/__tests__/make-fresh-game.js";
 import {
 	type DispatcherSnapshot,
 	dispatchActiveSession,
@@ -21,8 +22,7 @@ describe("dispatchActiveSession — five-state truth table", () => {
 			activeSessionId: "0xABCD",
 			loadResult: {
 				kind: "ok",
-				// biome-ignore lint/suspicious/noExplicitAny: minimal stub for type check
-				state: {} as any,
+				state: makeFreshGame(),
 				sessionId: "0xABCD",
 				createdAt: "2024-01-01T00:00:00.000Z",
 				lastSavedAt: "2024-01-01T00:00:00.000Z",

@@ -1,5 +1,6 @@
 import { continueLogsInNewRoom } from "../game/engine.js";
 import type { AiId, GameState } from "../game/types.js";
+import { asRecord, numberOr, stringOr } from "../json-narrowing.js";
 import {
 	type DeserializeResult,
 	deserializeSession,
@@ -7,32 +8,33 @@ import {
 	serializeSession,
 } from "./session-codec.js";
 
-export type SessionInfo =
-	| {
-			kind: "ok";
-			lastSavedAt: string;
-			epoch: number;
-			round: number;
-			daemonFiles: Array<{ name: string; size: number }>;
-			engineSize: number;
-	  }
-	| { kind: "broken"; daemonFiles: Array<{ name: string; size: number }> }
+interface DaemonFileInfo {
+	name: string;
+	size: number;
+}
+
+interface LoadedSessionInfo {
+	lastSavedAt: string;
+	epoch: number;
+	round: number;
+	daemonFiles: DaemonFileInfo[];
+	engineSize: number;
+}
+
+type ActiveSessionInfo =
+	| ({ kind: "ok" } & LoadedSessionInfo)
+	| { kind: "broken"; daemonFiles: DaemonFileInfo[] }
 	| {
 			kind: "version-mismatch";
 			schemaVersion: number;
 			lastSavedAt?: string;
 			epoch?: number;
-			daemonFiles: Array<{ name: string; size: number }>;
-	  }
-	| {
-			kind: "archived";
-			lastSavedAt: string;
-			lastPlayedAt: string;
-			epoch: number;
-			round: number;
-			daemonFiles: Array<{ name: string; size: number }>;
-			engineSize: number;
+			daemonFiles: DaemonFileInfo[];
 	  };
+
+export type SessionInfo =
+	| ActiveSessionInfo
+	| ({ kind: "archived"; lastPlayedAt: string } & LoadedSessionInfo);
 
 export const ACTIVE_KEY = "hi-blue:active-session";
 export const SESSIONS_PREFIX = "hi-blue:sessions/";
@@ -49,16 +51,7 @@ export type SaveResult =
 
 export type LoadResult =
 	| { kind: "none" }
-	| {
-			kind: "ok";
-			state: GameState;
-			sessionId: string;
-			createdAt: string;
-			lastSavedAt: string;
-			epoch: number;
-	  }
-	| { kind: "broken"; sessionId: string }
-	| { kind: "version-mismatch"; sessionId: string; schemaVersion: number };
+	| (DeserializeResult & { sessionId: string });
 
 const SESSION_ID_HEX_DIGITS = 4;
 const SESSION_ID_RANGE = 0x10000;
@@ -107,47 +100,34 @@ function removeKeysUnder(prefix: string): void {
 	}
 }
 
-function readDaemonEntries(
-	directory: string,
-): Array<{ suffix: string; value: string }> {
-	const entries: Array<{ suffix: string; value: string }> = [];
-	for (const key of keysUnder(directory)) {
-		const suffix = key.slice(directory.length);
-		if (!suffix.endsWith(".txt")) continue;
-		const value = localStorage.getItem(key);
-		if (value !== null) entries.push({ suffix, value });
-	}
-	return entries;
-}
-
-function listSessionIdsUnder(storagePrefix: string): string[] {
-	try {
-		const ids = new Set<string>();
-		for (const key of keysUnder(storagePrefix)) {
-			const rest = key.slice(storagePrefix.length);
-			const slashIdx = rest.indexOf("/");
-			if (slashIdx === -1) continue;
-			const id = rest.slice(0, slashIdx);
-			if (id) ids.add(id);
-		}
-		return Array.from(ids);
-	} catch {
-		return [];
-	}
-}
-
 function ignoringStorageErrors(storageAction: () => void): void {
 	try {
 		storageAction();
 	} catch {}
 }
 
-export function getActiveSessionId(): string | null {
+function readStorageOr<T>(fallback: T, read: () => T): T {
 	try {
-		return localStorage.getItem(ACTIVE_KEY);
+		return read();
 	} catch {
-		return null;
+		return fallback;
 	}
+}
+
+function listSessionIdsUnder(storagePrefix: string): string[] {
+	return readStorageOr([], () => {
+		const ids = new Set<string>();
+		for (const key of keysUnder(storagePrefix)) {
+			const rest = key.slice(storagePrefix.length);
+			const slashIdx = rest.indexOf("/");
+			if (slashIdx > 0) ids.add(rest.slice(0, slashIdx));
+		}
+		return Array.from(ids);
+	});
+}
+
+export function getActiveSessionId(): string | null {
+	return readStorageOr(null, () => localStorage.getItem(ACTIVE_KEY));
 }
 
 export interface ActiveSessionToken {
@@ -171,39 +151,79 @@ export function mintAndActivateNewSession(): string {
 	return id;
 }
 
-function metaKey(prefix: string, sessionId: string): string {
-	return `${prefix}${sessionId}/meta.json`;
-}
-
-function daemonKey(prefix: string, sessionId: string, aiId: AiId): string {
-	return `${prefix}${sessionId}/${aiId}.txt`;
-}
-
-function engineKey(prefix: string, sessionId: string): string {
-	return `${prefix}${sessionId}/engine.dat`;
-}
-
-function savingMarkerKey(prefix: string, sessionId: string): string {
-	return `${prefix}${sessionId}/saving`;
-}
+const DAEMON_FILE_SUFFIX = ".txt";
 
 function sessionDir(prefix: string, sessionId: string): string {
 	return `${prefix}${sessionId}/`;
 }
 
-function readMetaFile(prefix: string, sessionId: string): MetaFile | null {
-	let meta: MetaFile | null = null;
-	ignoringStorageErrors(() => {
-		const metaRaw = localStorage.getItem(metaKey(prefix, sessionId));
-		if (metaRaw) meta = JSON.parse(metaRaw) as MetaFile;
+function metaKey(prefix: string, sessionId: string): string {
+	return `${sessionDir(prefix, sessionId)}meta.json`;
+}
+
+function daemonFileName(aiId: AiId): string {
+	return `${aiId}${DAEMON_FILE_SUFFIX}`;
+}
+
+function daemonKey(prefix: string, sessionId: string, aiId: AiId): string {
+	return `${sessionDir(prefix, sessionId)}${daemonFileName(aiId)}`;
+}
+
+function engineKey(prefix: string, sessionId: string): string {
+	return `${sessionDir(prefix, sessionId)}engine.dat`;
+}
+
+function savingMarkerKey(prefix: string, sessionId: string): string {
+	return `${sessionDir(prefix, sessionId)}saving`;
+}
+
+function saveWasInterrupted(prefix: string, sessionId: string): boolean {
+	return localStorage.getItem(savingMarkerKey(prefix, sessionId)) !== null;
+}
+
+interface StoredMeta {
+	createdAt: string | undefined;
+	lastSavedAt: string | undefined;
+	lastPlayedAt: string | undefined;
+	epoch: number | undefined;
+	preV6Phase: number | undefined;
+}
+
+function parseStoredMeta(metaJson: string): StoredMeta {
+	const meta = asRecord(JSON.parse(metaJson));
+	return {
+		createdAt: stringOr(meta?.createdAt, undefined),
+		lastSavedAt: stringOr(meta?.lastSavedAt, undefined),
+		lastPlayedAt: stringOr(meta?.lastPlayedAt, undefined),
+		epoch: numberOr(meta?.epoch, undefined),
+		preV6Phase: numberOr(meta?.phase, undefined),
+	};
+}
+
+function readStoredMeta(prefix: string, sessionId: string): StoredMeta | null {
+	return readStorageOr(null, () => {
+		const metaJson = localStorage.getItem(metaKey(prefix, sessionId));
+		return metaJson === null ? null : parseStoredMeta(metaJson);
 	});
-	return meta;
 }
 
 interface StoredSessionFiles {
 	meta: string | null;
-	daemonEntries: Array<{ suffix: string; value: string }>;
+	daemons: Record<AiId, string>;
 	engine: string | null;
+}
+
+function* daemonFilesOf(
+	prefix: string,
+	sessionId: string,
+): Generator<[AiId, string]> {
+	const directory = sessionDir(prefix, sessionId);
+	for (const key of keysUnder(directory)) {
+		if (!key.endsWith(DAEMON_FILE_SUFFIX)) continue;
+		const daemonJson = localStorage.getItem(key);
+		if (daemonJson === null) continue;
+		yield [key.slice(directory.length, -DAEMON_FILE_SUFFIX.length), daemonJson];
+	}
 }
 
 function readSessionFiles(
@@ -212,9 +232,22 @@ function readSessionFiles(
 ): StoredSessionFiles {
 	return {
 		meta: localStorage.getItem(metaKey(prefix, sessionId)),
-		daemonEntries: readDaemonEntries(sessionDir(prefix, sessionId)),
+		daemons: Object.fromEntries(daemonFilesOf(prefix, sessionId)),
 		engine: localStorage.getItem(engineKey(prefix, sessionId)),
 	};
+}
+
+function writeDaemonsThenEngine(
+	prefix: string,
+	sessionId: string,
+	{ daemons, engine }: Pick<StoredSessionFiles, "daemons" | "engine">,
+): void {
+	for (const [aiId, daemonJson] of Object.entries(daemons)) {
+		localStorage.setItem(daemonKey(prefix, sessionId, aiId), daemonJson);
+	}
+	if (engine !== null) {
+		localStorage.setItem(engineKey(prefix, sessionId), engine);
+	}
 }
 
 function writeSessionFiles(
@@ -225,12 +258,7 @@ function writeSessionFiles(
 	if (files.meta !== null) {
 		localStorage.setItem(metaKey(prefix, sessionId), files.meta);
 	}
-	for (const { suffix, value } of files.daemonEntries) {
-		localStorage.setItem(`${sessionDir(prefix, sessionId)}${suffix}`, value);
-	}
-	if (files.engine !== null) {
-		localStorage.setItem(engineKey(prefix, sessionId), files.engine);
-	}
+	writeDaemonsThenEngine(prefix, sessionId, files);
 }
 
 export function saveActiveSession(
@@ -238,7 +266,7 @@ export function saveActiveSession(
 	opts?: {
 		createdAt?: string;
 		sessionId?: string | null;
-		expectedLastSavedAt?: string;
+		expectedLastSavedAt?: string | null;
 		advanceEpoch?: boolean;
 	},
 ): SaveResult {
@@ -247,19 +275,14 @@ export function saveActiveSession(
 
 	const now = new Date().toISOString();
 
-	const existingMeta = readMetaFile(SESSIONS_PREFIX, sessionId);
-	const expected = opts?.expectedLastSavedAt;
-	if (expected !== undefined && existingMeta?.lastSavedAt !== expected) {
+	const existingMeta = readStoredMeta(SESSIONS_PREFIX, sessionId);
+	const expected = opts?.expectedLastSavedAt ?? null;
+	if (expected !== null && existingMeta?.lastSavedAt !== expected) {
 		return { ok: false, reason: "stale" };
 	}
-	const storedEpoch =
-		typeof existingMeta?.epoch === "number" ? existingMeta.epoch : 1;
+	const storedEpoch = existingMeta?.epoch ?? 1;
 	const epoch = opts?.advanceEpoch ? storedEpoch + 1 : storedEpoch;
-	const existingCreatedAt =
-		typeof existingMeta?.createdAt === "string"
-			? existingMeta.createdAt
-			: undefined;
-	const createdAt = opts?.createdAt ?? existingCreatedAt ?? now;
+	const createdAt = opts?.createdAt ?? existingMeta?.createdAt ?? now;
 
 	let files: ReturnType<typeof serializeSession>;
 	try {
@@ -276,15 +299,7 @@ export function saveActiveSession(
 		markerWritten = true;
 		localStorage.setItem(metaKey(SESSIONS_PREFIX, sessionId), files.meta);
 		anyDataKeyWritten = true;
-
-		for (const [aiId, daemonJson] of Object.entries(files.daemons)) {
-			localStorage.setItem(
-				daemonKey(SESSIONS_PREFIX, sessionId, aiId),
-				daemonJson,
-			);
-		}
-
-		localStorage.setItem(engineKey(SESSIONS_PREFIX, sessionId), files.engine);
+		writeDaemonsThenEngine(SESSIONS_PREFIX, sessionId, files);
 		localStorage.removeItem(markerKey);
 
 		return { ok: true, lastSavedAt: now };
@@ -314,30 +329,19 @@ function saveFailureReason(err: unknown): "quota" | "unavailable" | "unknown" {
 }
 
 export function readSessionLastSavedAt(sessionId: string): string | null {
-	const lastSavedAt = readMetaFile(SESSIONS_PREFIX, sessionId)?.lastSavedAt;
-	return typeof lastSavedAt === "string" ? lastSavedAt : null;
+	return readStoredMeta(SESSIONS_PREFIX, sessionId)?.lastSavedAt ?? null;
 }
 
 export function sessionChangedSince(
 	sessionId: string,
 	lastSavedAt: string | null,
 ): boolean {
-	let metaRaw: string | null;
-	try {
-		metaRaw = localStorage.getItem(metaKey(SESSIONS_PREFIX, sessionId));
-	} catch {
-		return false;
-	}
-	if (metaRaw === null) return lastSavedAt !== null;
-	let meta: Partial<MetaFile> | null;
-	try {
-		meta = JSON.parse(metaRaw) as Partial<MetaFile> | null;
-	} catch {
-		return false;
-	}
-	const storedLastSavedAt =
-		typeof meta?.lastSavedAt === "string" ? meta.lastSavedAt : null;
-	return storedLastSavedAt !== lastSavedAt;
+	return readStorageOr(false, () => {
+		const metaJson = localStorage.getItem(metaKey(SESSIONS_PREFIX, sessionId));
+		const storedLastSavedAt =
+			metaJson === null ? undefined : parseStoredMeta(metaJson).lastSavedAt;
+		return (storedLastSavedAt ?? null) !== lastSavedAt;
+	});
 }
 
 export function isSessionStorageKey(key: string, sessionId: string): boolean {
@@ -345,13 +349,9 @@ export function isSessionStorageKey(key: string, sessionId: string): boolean {
 }
 
 export function isSessionSaveInProgress(sessionId: string): boolean {
-	try {
-		return (
-			localStorage.getItem(savingMarkerKey(SESSIONS_PREFIX, sessionId)) !== null
-		);
-	} catch {
-		return false;
-	}
+	return readStorageOr(false, () =>
+		saveWasInterrupted(SESSIONS_PREFIX, sessionId),
+	);
 }
 
 export function loadActiveSession(): LoadResult {
@@ -375,11 +375,7 @@ export function deactivateActiveSession(): void {
 }
 
 export function hasLegacySave(): boolean {
-	try {
-		return localStorage.getItem(LEGACY_KEY) !== null;
-	} catch {
-		return false;
-	}
+	return readStorageOr(false, () => localStorage.getItem(LEGACY_KEY) !== null);
 }
 
 export function deleteLegacySaveKey(): void {
@@ -390,57 +386,19 @@ export function loadSession(
 	sessionId: string,
 	storagePrefix = SESSIONS_PREFIX,
 ): LoadResult {
-	try {
-		const metaJson = localStorage.getItem(metaKey(storagePrefix, sessionId));
-		const engineBlob = localStorage.getItem(
-			engineKey(storagePrefix, sessionId),
-		);
-
-		const saveWasInterrupted =
-			localStorage.getItem(savingMarkerKey(storagePrefix, sessionId)) !== null;
-		if (saveWasInterrupted) return { kind: "broken", sessionId };
-
-		const mintedButNeverSaved = metaJson === null && engineBlob === null;
-		if (mintedButNeverSaved) return { kind: "none" };
-
-		if (engineBlob === null || metaJson === null) {
+	return readStorageOr<LoadResult>({ kind: "broken", sessionId }, () => {
+		if (saveWasInterrupted(storagePrefix, sessionId)) {
 			return { kind: "broken", sessionId };
 		}
-
-		const daemonsRaw: Record<AiId, string> = {};
-		for (const { suffix, value } of readDaemonEntries(
-			sessionDir(storagePrefix, sessionId),
-		)) {
-			daemonsRaw[suffix.slice(0, -4)] = value;
-		}
-
-		const result: DeserializeResult = deserializeSession({
-			meta: metaJson,
-			daemons: daemonsRaw,
-			engine: engineBlob,
-		});
-
-		if (result.kind === "ok") {
-			return {
-				kind: "ok",
-				state: result.state,
-				sessionId,
-				createdAt: result.createdAt,
-				lastSavedAt: result.lastSavedAt,
-				epoch: result.epoch,
-			};
-		}
-		if (result.kind === "version-mismatch") {
-			return {
-				kind: "version-mismatch",
-				sessionId,
-				schemaVersion: result.schemaVersion,
-			};
-		}
-		return { kind: "broken", sessionId };
-	} catch {
-		return { kind: "broken", sessionId };
-	}
+		const { meta, daemons, engine } = readSessionFiles(
+			storagePrefix,
+			sessionId,
+		);
+		const mintedButNeverSaved = meta === null && engine === null;
+		if (mintedButNeverSaved) return { kind: "none" };
+		if (meta === null) return { kind: "broken", sessionId };
+		return { ...deserializeSession({ meta, daemons, engine }), sessionId };
+	});
 }
 
 export function listSessions(): string[] {
@@ -471,76 +429,55 @@ export function loadArchivedSession(sessionId: string): LoadResult {
 }
 
 function listDaemonFiles(
-	prefix: string,
-): Array<{ name: string; size: number }> {
-	const files: Array<{ name: string; size: number }> = [];
+	storagePrefix: string,
+	sessionId: string,
+): DaemonFileInfo[] {
+	const files: DaemonFileInfo[] = [];
 	ignoringStorageErrors(() => {
-		for (const key of keysUnder(prefix)) {
-			const suffix = key.slice(prefix.length);
-			if (suffix.endsWith(".txt")) {
-				const value = localStorage.getItem(key);
-				files.push({ name: suffix, size: value?.length ?? 0 });
-			}
+		for (const [aiId, daemonJson] of daemonFilesOf(storagePrefix, sessionId)) {
+			files.push({ name: daemonFileName(aiId), size: daemonJson.length });
 		}
 	});
 	return files.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-type UnloadableSessionInfo = Extract<
-	SessionInfo,
-	{ kind: "broken" | "version-mismatch" }
->;
-
-type InspectedSession =
-	| { loaded: Extract<LoadResult, { kind: "ok" }> }
-	| { unloadable: UnloadableSessionInfo };
-
-function inspectSession(id: string, storagePrefix: string): InspectedSession {
+function inspectSession(id: string, storagePrefix: string): ActiveSessionInfo {
 	const result = loadSession(id, storagePrefix);
-	const dir = sessionDir(storagePrefix, id);
+	if (result.kind === "none") return { kind: "broken", daemonFiles: [] };
+
+	const daemonFiles = listDaemonFiles(storagePrefix, id);
 	switch (result.kind) {
-		case "ok":
-			return { loaded: result };
 		case "broken":
-			return {
-				unloadable: { kind: "broken", daemonFiles: listDaemonFiles(dir) },
-			};
+			return { kind: "broken", daemonFiles };
 		case "version-mismatch":
 			return {
-				unloadable: {
-					kind: "version-mismatch",
-					schemaVersion: result.schemaVersion,
-					daemonFiles: listDaemonFiles(dir),
-				},
+				kind: "version-mismatch",
+				schemaVersion: result.schemaVersion,
+				daemonFiles,
 			};
-		case "none":
-			return { unloadable: { kind: "broken", daemonFiles: [] } };
+		case "ok":
+			return {
+				kind: "ok",
+				lastSavedAt: result.lastSavedAt,
+				epoch: result.epoch,
+				round: result.state.round,
+				daemonFiles,
+				engineSize:
+					localStorage.getItem(engineKey(storagePrefix, id))?.length ?? 0,
+			};
 	}
-}
-
-function engineSize(storagePrefix: string, id: string): number {
-	return (localStorage.getItem(engineKey(storagePrefix, id)) ?? "").length;
 }
 
 export function getArchivedSessionInfo(
 	id: string,
-): Extract<SessionInfo, { kind: "archived" | "broken" | "version-mismatch" }> {
-	const inspected = inspectSession(id, ARCHIVE_PREFIX);
-	if ("unloadable" in inspected) return inspected.unloadable;
-	const { loaded } = inspected;
-
-	const meta = readMetaFile(ARCHIVE_PREFIX, id);
+): Exclude<SessionInfo, { kind: "ok" }> {
+	const info = inspectSession(id, ARCHIVE_PREFIX);
+	if (info.kind !== "ok") return info;
+	const lastPlayedAt = readStoredMeta(ARCHIVE_PREFIX, id)?.lastPlayedAt;
 	return {
+		...info,
 		kind: "archived",
-		lastSavedAt: loaded.lastSavedAt,
-		lastPlayedAt:
-			typeof meta?.lastPlayedAt === "string"
-				? meta.lastPlayedAt
-				: loaded.lastSavedAt,
-		epoch: typeof meta?.epoch === "number" ? meta.epoch : loaded.epoch,
-		round: loaded.state.round,
-		daemonFiles: listDaemonFiles(sessionDir(ARCHIVE_PREFIX, id)),
-		engineSize: engineSize(ARCHIVE_PREFIX, id),
+		lastPlayedAt: lastPlayedAt ?? info.lastSavedAt,
 	};
 }
 
@@ -548,20 +485,27 @@ export function rmArchivedSession(id: string): void {
 	ignoringStorageErrors(() => removeKeysUnder(sessionDir(ARCHIVE_PREFIX, id)));
 }
 
-export function isSessionComplete(sessionId: string): boolean {
-	const files = readSessionFiles(SESSIONS_PREFIX, sessionId);
+function isCompleteSave(
+	sessionId: string,
+	{ meta, engine }: StoredSessionFiles,
+): boolean {
 	return (
-		files.meta !== null &&
-		files.engine !== null &&
-		localStorage.getItem(savingMarkerKey(SESSIONS_PREFIX, sessionId)) === null
+		meta !== null &&
+		engine !== null &&
+		!saveWasInterrupted(SESSIONS_PREFIX, sessionId)
+	);
+}
+
+export function isSessionComplete(sessionId: string): boolean {
+	return isCompleteSave(
+		sessionId,
+		readSessionFiles(SESSIONS_PREFIX, sessionId),
 	);
 }
 
 export async function archiveSession(sessionId: string): Promise<void> {
 	const files = readSessionFiles(SESSIONS_PREFIX, sessionId);
-	const saveWasInterrupted =
-		localStorage.getItem(savingMarkerKey(SESSIONS_PREFIX, sessionId)) !== null;
-	if (files.meta === null || files.engine === null || saveWasInterrupted) {
+	if (files.meta === null || !isCompleteSave(sessionId, files)) {
 		throw new Error(
 			`archiveSession: session "${sessionId}" is incomplete or missing`,
 		);
@@ -613,49 +557,20 @@ export function seedFromArchive(
 	const files = serializeSession(broadcastedState, now, now, newEpoch);
 
 	const newId = mintSessionId();
-	writeSessionFiles(SESSIONS_PREFIX, newId, {
-		meta: files.meta,
-		daemonEntries: Object.entries(files.daemons).map(([aiId, value]) => ({
-			suffix: `${aiId}.txt`,
-			value,
-		})),
-		engine: files.engine,
-	});
+	writeSessionFiles(SESSIONS_PREFIX, newId, files);
 
 	return newId;
 }
 
-export function getSessionInfo(
-	id: string,
-): Extract<SessionInfo, { kind: "ok" | "broken" | "version-mismatch" }> {
-	const inspected = inspectSession(id, SESSIONS_PREFIX);
-
-	if ("unloadable" in inspected) {
-		const info = inspected.unloadable;
-		if (info.kind !== "version-mismatch") return info;
-		const meta = readMetaFile(SESSIONS_PREFIX, id) as
-			| (MetaFile & { phase?: number })
-			| null;
-		const lastSavedAt =
-			typeof meta?.lastSavedAt === "string" ? meta.lastSavedAt : undefined;
-		const epochOrPreV6Phase =
-			typeof meta?.epoch === "number" ? meta.epoch : meta?.phase;
-		const epoch =
-			typeof epochOrPreV6Phase === "number" ? epochOrPreV6Phase : undefined;
-		return {
-			...info,
-			...(lastSavedAt !== undefined ? { lastSavedAt } : {}),
-			...(epoch !== undefined ? { epoch } : {}),
-		};
-	}
-
-	const { loaded } = inspected;
+export function getSessionInfo(id: string): ActiveSessionInfo {
+	const info = inspectSession(id, SESSIONS_PREFIX);
+	if (info.kind !== "version-mismatch") return info;
+	const meta = readStoredMeta(SESSIONS_PREFIX, id);
+	const lastSavedAt = meta?.lastSavedAt;
+	const epoch = meta?.epoch ?? meta?.preV6Phase;
 	return {
-		kind: "ok",
-		lastSavedAt: loaded.lastSavedAt,
-		epoch: loaded.epoch,
-		round: loaded.state.round,
-		daemonFiles: listDaemonFiles(sessionDir(SESSIONS_PREFIX, id)),
-		engineSize: engineSize(SESSIONS_PREFIX, id),
+		...info,
+		...(lastSavedAt !== undefined ? { lastSavedAt } : {}),
+		...(epoch !== undefined ? { epoch } : {}),
 	};
 }

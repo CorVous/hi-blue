@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ACTIVE_KEY, LEGACY_KEY } from "../persistence/session-storage.js";
 import { awaitIgnoringRejection } from "./fixtures/await-ignoring-rejection";
+import { getMain, mountIndexPage } from "./fixtures/index-page";
 import { installLocalStorageStub } from "./fixtures/local-storage";
-import { STATIC_CONTENT_PACKS } from "./fixtures/static-content-packs";
+import { STATIC_DUAL_PACKS } from "./fixtures/static-content-packs";
 import { STATIC_PERSONAS } from "./fixtures/static-personas";
 
 vi.mock("../../content/persona-generator", () => ({
@@ -9,85 +11,12 @@ vi.mock("../../content/persona-generator", () => ({
 }));
 
 vi.mock("../../content/content-pack-generator", () => ({
-	generateDualContentPacks: async () => ({
-		packA: STATIC_CONTENT_PACKS[0],
-		packB: STATIC_CONTENT_PACKS[0],
-	}),
+	generateDualContentPacks: async () => STATIC_DUAL_PACKS,
 }));
-
-const INDEX_BODY_HTML = `
-<main>
-  <section id="start-screen" hidden>
-    <p class="start-placeholder">initialising daemon mesh&hellip;</p>
-    <button id="begin" type="button" disabled>[ BEGIN ]</button>
-  </section>
-  <div id="panels" class="row">
-    <article class="ai-panel" data-ai="red">
-      <header class="panel-header">
-        <span class="panel-name"></span>
-        <span class="panel-budget" data-budget=""></span>
-      </header>
-      <div class="transcript" data-transcript="red"></div>
-    </article>
-    <article class="ai-panel" data-ai="green">
-      <header class="panel-header">
-        <span class="panel-name"></span>
-        <span class="panel-budget" data-budget=""></span>
-      </header>
-      <div class="transcript" data-transcript="green"></div>
-    </article>
-    <article class="ai-panel" data-ai="cyan">
-      <header class="panel-header">
-        <span class="panel-name"></span>
-        <span class="panel-budget" data-budget=""></span>
-      </header>
-      <div class="transcript" data-transcript="cyan"></div>
-    </article>
-  </div>
-  <form id="composer">
-    <div class="prompt-wrap">
-      <div id="prompt-overlay" aria-hidden="true"></div>
-      <input id="prompt" type="text" placeholder="Enter a message…" autocomplete="off" />
-    </div>
-    <output id="lockout-error" class="lockout-error" role="status" aria-live="polite" hidden></output>
-    <button id="send" type="submit">Send</button>
-  </form>
-  <section id="cap-hit" hidden></section>
-  <aside id="persistence-warning" hidden role="status" aria-live="polite"></aside>
-  <section id="endgame" hidden>
-    <h2>hi-blue — endgame</h2>
-    <div id="endgame-subtitle"></div>
-    <div id="endgame-final-round" class="endgame-section" hidden>
-      <div id="endgame-final-lines" class="transcript"></div>
-    </div>
-    <div class="endgame-section">
-      <h3>Save the AIs to USB</h3>
-      <button type="button" id="download-ais-btn">Download AIs</button>
-      <output id="download-status" aria-live="polite"></output>
-    </div>
-    <div class="endgame-section">
-      <h3>Submit anonymous diagnostics</h3>
-      <input type="text" id="diagnostics-summary" placeholder="one word (e.g. curious)" maxlength="30" />
-      <button type="button" id="submit-diagnostics-btn">Submit diagnostics</button>
-      <output id="diagnostics-status" aria-live="polite"></output>
-    </div>
-  </section>
-</main>
-<script type="module" src="./assets/index.js"></script>
-`;
-
-const LEGACY_KEY = "hi-blue-game-state";
-const ACTIVE_KEY = "hi-blue:active-session";
-
-function getMain(): HTMLElement {
-	const main = document.querySelector<HTMLElement>("main");
-	if (!main) throw new Error("main element not found");
-	return main;
-}
 
 describe("renderStart — legacy-save-discarded banner (via reason param)", () => {
 	beforeEach(() => {
-		document.body.innerHTML = INDEX_BODY_HTML;
+		mountIndexPage();
 	});
 
 	afterEach(() => {

@@ -1,47 +1,55 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TOOL_DEFINITIONS } from "../game/tool-registry.js";
 import {
 	CapHitError,
 	chatCompletionJson,
 	HttpStatusError,
 	isRetryPointless,
+	type OpenAiMessage,
 	parseCapHitFromResponse,
 	resolveLLMTarget,
 	streamCompletion,
 	UpstreamErrorBodyError,
 } from "../llm-client.js";
-
-// biome-ignore lint/suspicious/noExplicitAny: stubbing a build-time constant
-(globalThis as any).__WORKER_BASE_URL__ = "http://localhost:8787";
-// biome-ignore lint/suspicious/noExplicitAny: stubbing a build-time constant
-(globalThis as any).__DEV__ = true;
+import {
+	contentEvent,
+	okStreamResponse,
+	reasoningEvent,
+	SSE_DONE,
+	toolCallsEvent,
+} from "./fixtures/sse";
 
 const WORKER_COMPLETIONS_URL = "http://localhost:8787/v1/chat/completions";
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 
-function makeSSEStream(chunks: string[]): ReadableStream<Uint8Array> {
-	const encoder = new TextEncoder();
-	return new ReadableStream<Uint8Array>({
-		start(controller) {
-			for (const chunk of chunks) {
-				controller.enqueue(encoder.encode(chunk));
-			}
-			controller.close();
-		},
-	});
+const HELLO: OpenAiMessage[] = [{ role: "user", content: "hello" }];
+
+function stubStoredKey(key: string | null): void {
+	vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(key) });
 }
 
-function makeFetchResponse(
-	body: ReadableStream<Uint8Array>,
-	ok = true,
-): Response {
-	return {
-		ok,
-		status: ok ? 200 : 500,
-		statusText: ok ? "OK" : "Internal Server Error",
-		body,
-		headers: { get: () => null },
-	} as unknown as Response;
+function stubFetch(response: Response) {
+	const mockFetch = vi.fn<typeof fetch>(async () => response.clone());
+	vi.stubGlobal("fetch", mockFetch);
+	return mockFetch;
+}
+
+function jsonResponse(body: unknown, init?: ResponseInit): Response {
+	return new Response(JSON.stringify(body), init);
+}
+
+async function streamedRequest(
+	opts: Partial<Parameters<typeof streamCompletion>[0]> = {},
+	chunks: string[] = [SSE_DONE],
+) {
+	const mockFetch = stubFetch(okStreamResponse(chunks));
+	await streamCompletion({ messages: HELLO, onDelta: vi.fn(), ...opts });
+	const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+	return { url, init, body: JSON.parse(init.body as string) };
+}
+
+function failedJsonCompletion(): Promise<unknown> {
+	return chatCompletionJson({ messages: HELLO }).catch((err: unknown) => err);
 }
 
 function make429Response(
@@ -60,15 +68,13 @@ function make429Response(
 	} as unknown as Response;
 }
 
-describe("resolveLLMTarget", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+afterEach(() => {
+	vi.unstubAllGlobals();
+});
 
+describe("resolveLLMTarget", () => {
 	it("returns OpenRouter URL and Bearer header when key present", () => {
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue("sk-test-key"),
-		});
+		stubStoredKey("sk-test-key");
 
 		const { url, headers } = resolveLLMTarget();
 
@@ -78,9 +84,7 @@ describe("resolveLLMTarget", () => {
 	});
 
 	it("returns Worker URL and no Authorization header when key absent", () => {
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue(null),
-		});
+		stubStoredKey(null);
 
 		const { url, headers } = resolveLLMTarget();
 
@@ -90,9 +94,7 @@ describe("resolveLLMTarget", () => {
 	});
 
 	it("treats empty-string key as absent (falls back to free-tier)", () => {
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue(""),
-		});
+		stubStoredKey("");
 
 		const { url, headers } = resolveLLMTarget();
 
@@ -209,23 +211,18 @@ describe("parseCapHitFromResponse", () => {
 
 describe("chatCompletionJson — non-cap 429", () => {
 	it("throws a retryable HttpStatusError carrying the upstream message rather than CapHitError", async () => {
-		vi.stubGlobal(
-			"fetch",
-			vi.fn().mockResolvedValue(
-				new Response(
-					JSON.stringify({ error: { message: "Provider rate limited" } }),
-					{
-						status: 429,
-						statusText: "Too Many Requests",
-						headers: { "Content-Type": "application/json" },
-					},
-				),
+		stubFetch(
+			jsonResponse(
+				{ error: { message: "Provider rate limited" } },
+				{
+					status: 429,
+					statusText: "Too Many Requests",
+					headers: { "Content-Type": "application/json" },
+				},
 			),
 		);
 
-		const error = await chatCompletionJson({
-			messages: [{ role: "user", content: "hi" }],
-		}).catch((err: unknown) => err);
+		const error = await failedJsonCompletion();
 
 		expect(error).toBeInstanceOf(HttpStatusError);
 		expect(error).not.toBeInstanceOf(CapHitError);
@@ -241,23 +238,16 @@ describe("chatCompletionJson — non-cap 429", () => {
 });
 
 describe("chatCompletionJson — HTTP errors", () => {
-	afterEach(() => {
-		vi.unstubAllGlobals();
-	});
-
 	function stubErrorResponse(
 		status: number,
 		body: unknown,
 		headers: Record<string, string> = {},
 	): void {
-		vi.stubGlobal(
-			"fetch",
-			vi.fn().mockResolvedValue(
-				new Response(JSON.stringify(body), {
-					status,
-					headers: { "Content-Type": "application/json", ...headers },
-				}),
-			),
+		stubFetch(
+			jsonResponse(body, {
+				status,
+				headers: { "Content-Type": "application/json", ...headers },
+			}),
 		);
 	}
 
@@ -268,9 +258,7 @@ describe("chatCompletionJson — HTTP errors", () => {
 			error: { message: "No auth credentials found", code: status },
 		});
 
-		const error = await chatCompletionJson({
-			messages: [{ role: "user", content: "hi" }],
-		}).catch((err: unknown) => err);
+		const error = await failedJsonCompletion();
 
 		expect(error).toBeInstanceOf(HttpStatusError);
 		expect((error as HttpStatusError).status).toBe(status);
@@ -282,19 +270,14 @@ describe("chatCompletionJson — HTTP errors", () => {
 	});
 
 	it("a 5xx without a JSON body keeps the bare status line and stays retryable", async () => {
-		vi.stubGlobal(
-			"fetch",
-			vi.fn().mockResolvedValue(
-				new Response("<html>bad gateway</html>", {
-					status: 502,
-					statusText: "Bad Gateway",
-				}),
-			),
+		stubFetch(
+			new Response("<html>bad gateway</html>", {
+				status: 502,
+				statusText: "Bad Gateway",
+			}),
 		);
 
-		const error = await chatCompletionJson({
-			messages: [{ role: "user", content: "hi" }],
-		}).catch((err: unknown) => err);
+		const error = await failedJsonCompletion();
 
 		expect(error).toBeInstanceOf(HttpStatusError);
 		expect((error as HttpStatusError).upstreamMessage).toBeNull();
@@ -309,23 +292,17 @@ describe("chatCompletionJson — HTTP errors", () => {
 			{ "Retry-After": "7" },
 		);
 
-		const error = await chatCompletionJson({
-			messages: [{ role: "user", content: "hi" }],
-		}).catch((err: unknown) => err);
+		const error = await failedJsonCompletion();
 
 		expect((error as HttpStatusError).retryAfterSec).toBe(7);
 	});
 });
 
 describe("abort signals", () => {
-	afterEach(() => {
-		vi.unstubAllGlobals();
-	});
-
 	it("chatCompletionJson hands its signal to fetch", async () => {
 		const mockFetch = vi.fn().mockResolvedValue(
-			new Response(
-				JSON.stringify({ choices: [{ message: { content: "{}" } }] }),
+			jsonResponse(
+				{ choices: [{ message: { content: "{}" } }] },
 				{
 					status: 200,
 				},
@@ -335,7 +312,7 @@ describe("abort signals", () => {
 		const controller = new AbortController();
 
 		await chatCompletionJson({
-			messages: [{ role: "user", content: "hi" }],
+			messages: HELLO,
 			signal: controller.signal,
 		});
 
@@ -343,16 +320,11 @@ describe("abort signals", () => {
 	});
 
 	it("streamCompletion hands its signal to fetch", async () => {
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream(["data: [DONE]\n\n"])),
-			);
-		vi.stubGlobal("fetch", mockFetch);
+		const mockFetch = stubFetch(okStreamResponse([SSE_DONE]));
 		const controller = new AbortController();
 
 		await streamCompletion({
-			messages: [{ role: "user", content: "hi" }],
+			messages: HELLO,
 			signal: controller.signal,
 			onDelta: () => {},
 		});
@@ -362,123 +334,39 @@ describe("abort signals", () => {
 });
 
 describe("streamCompletion — tools field", () => {
-	beforeEach(() => {
-		vi.stubGlobal("fetch", vi.fn());
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("includes tools and tool_choice:auto in the request body when tools are provided", async () => {
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue(null),
-		});
+		stubStoredKey(null);
 
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
-			tools: TOOL_DEFINITIONS,
-		});
-
-		const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-		const body = JSON.parse(init.body as string);
+		const { body } = await streamedRequest({ tools: TOOL_DEFINITIONS });
 		expect(body.tools).toEqual(TOOL_DEFINITIONS);
 		expect(body.tool_choice).toBe("auto");
 	});
 
 	it("omits tools and tool_choice when no tools are provided", async () => {
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue(null),
-		});
+		stubStoredKey(null);
 
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
-		});
-
-		const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-		const body = JSON.parse(init.body as string);
+		const { body } = await streamedRequest();
 		expect(body).not.toHaveProperty("tools");
 		expect(body).not.toHaveProperty("tool_choice");
 	});
 
 	it("omits tools and tool_choice when an empty tools array is provided", async () => {
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue(null),
-		});
+		stubStoredKey(null);
 
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
-			tools: [],
-		});
-
-		const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-		const body = JSON.parse(init.body as string);
+		const { body } = await streamedRequest({ tools: [] });
 		expect(body).not.toHaveProperty("tools");
 		expect(body).not.toHaveProperty("tool_choice");
 	});
 
 	it("BYOK path sends tools identically to the worker-proxy path", async () => {
-		const mockFetchWorker = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetchWorker);
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue(null),
-		});
-
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
+		stubStoredKey(null);
+		const { body: bodyWorker } = await streamedRequest({
 			tools: TOOL_DEFINITIONS,
 		});
-
-		const [, initWorker] = mockFetchWorker.mock.calls[0] as [
-			string,
-			RequestInit,
-		];
-		const bodyWorker = JSON.parse(initWorker.body as string);
-
-		const mockFetchByok = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetchByok);
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue("sk-byok-key"),
-		});
-
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
+		stubStoredKey("sk-byok-key");
+		const { body: bodyByok } = await streamedRequest({
 			tools: TOOL_DEFINITIONS,
 		});
-
-		const [, initByok] = mockFetchByok.mock.calls[0] as [string, RequestInit];
-		const bodyByok = JSON.parse(initByok.body as string);
 
 		expect(bodyWorker.tools).toEqual(TOOL_DEFINITIONS);
 		expect(bodyByok.tools).toEqual(TOOL_DEFINITIONS);
@@ -487,39 +375,24 @@ describe("streamCompletion — tools field", () => {
 	});
 
 	it("onToolCall is plumbed through when tool_calls are in the stream", async () => {
-		const toolCallChunk = `data: ${JSON.stringify({
-			choices: [
-				{
-					delta: {
-						tool_calls: [
-							{
-								index: 0,
-								id: "call_test",
-								type: "function",
-								function: { name: "pick_up", arguments: '{"item":"flower"}' },
-							},
-						],
+		const toolCallChunk =
+			toolCallsEvent(
+				[
+					{
+						index: 0,
+						id: "call_test",
+						type: "function",
+						function: { name: "pick_up", arguments: '{"item":"flower"}' },
 					},
-					finish_reason: "tool_calls",
-				},
-			],
-		})}\n\ndata: [DONE]\n\n`;
+				],
+				"tool_calls",
+			) + SSE_DONE;
 
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(makeFetchResponse(makeSSEStream([toolCallChunk])));
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue(null),
-		});
-
+		stubStoredKey(null);
 		const onToolCall = vi.fn();
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
-			tools: TOOL_DEFINITIONS,
-			onToolCall,
-		});
+		await streamedRequest({ tools: TOOL_DEFINITIONS, onToolCall }, [
+			toolCallChunk,
+		]);
 
 		expect(onToolCall).toHaveBeenCalledTimes(1);
 		expect(onToolCall).toHaveBeenCalledWith({
@@ -531,54 +404,22 @@ describe("streamCompletion — tools field", () => {
 });
 
 describe("streamCompletion", () => {
-	beforeEach(() => {
-		vi.stubGlobal("fetch", vi.fn());
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("forwards messages[] verbatim without prepending a placeholder", async () => {
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue(null),
-		});
-
+		stubStoredKey(null);
 		const customMessages = [
 			{ role: "system" as const, content: "You are a custom assistant." },
 			{ role: "user" as const, content: "hello" },
 		];
 
-		await streamCompletion({ messages: customMessages, onDelta: vi.fn() });
+		const { body } = await streamedRequest({ messages: customMessages });
 
-		const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-		const body = JSON.parse(init.body as string);
 		expect(body.messages).toEqual(customMessages);
 	});
 
 	it("POSTs to OpenRouter with Authorization when BYOK key is set", async () => {
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", {
-			getItem: vi.fn().mockReturnValue("sk-byok-key"),
-		});
+		stubStoredKey("sk-byok-key");
 
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
-		});
-
-		const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+		const { url, init } = await streamedRequest();
 		expect(url).toBe(OPENROUTER_URL);
 		expect((init.headers as Record<string, string>).Authorization).toBe(
 			"Bearer sk-byok-key",
@@ -586,23 +427,14 @@ describe("streamCompletion", () => {
 	});
 
 	it("forwards reasoning deltas to onReasoning callback", async () => {
-		const reasoningChunk = `data: ${JSON.stringify({ choices: [{ delta: { reasoning: "internal thought" } }] })}\n\n`;
-		const contentChunk = `data: ${JSON.stringify({ choices: [{ delta: { content: "final answer" } }] })}\n\n`;
-		const sseData = `${reasoningChunk}${contentChunk}data: [DONE]\n\n`;
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn().mockResolvedValue(makeFetchResponse(makeSSEStream([sseData]))),
-		);
-		vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(null) });
-
+		stubStoredKey(null);
 		const onDelta = vi.fn();
 		const onReasoning = vi.fn();
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta,
-			onReasoning,
-		});
+		await streamedRequest({ onDelta, onReasoning }, [
+			reasoningEvent("internal thought") +
+				contentEvent("final answer") +
+				SSE_DONE,
+		]);
 
 		expect(onReasoning).toHaveBeenCalledTimes(1);
 		expect(onReasoning).toHaveBeenCalledWith("internal thought");
@@ -611,74 +443,34 @@ describe("streamCompletion", () => {
 	});
 
 	it("includes reasoning:{enabled:false} in the body when disableReasoning is set", async () => {
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(null) });
+		stubStoredKey(null);
 
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
-			disableReasoning: true,
-		});
-
-		const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-		const body = JSON.parse(init.body as string);
+		const { body } = await streamedRequest({ disableReasoning: true });
 		expect(body.reasoning).toEqual({ enabled: false });
 	});
 
 	it("omits the reasoning field when disableReasoning is unset", async () => {
-		const mockFetch = vi
-			.fn()
-			.mockResolvedValue(
-				makeFetchResponse(makeSSEStream([`data: [DONE]\n\n`])),
-			);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(null) });
+		stubStoredKey(null);
 
-		await streamCompletion({
-			messages: [{ role: "user", content: "hello" }],
-			onDelta: vi.fn(),
-		});
-
-		const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
-		const body = JSON.parse(init.body as string);
+		const { body } = await streamedRequest();
 		expect(body).not.toHaveProperty("reasoning");
 	});
 });
 
 describe("chatCompletionJson", () => {
-	beforeEach(() => {
-		vi.stubGlobal("fetch", vi.fn());
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("throws UpstreamErrorBodyError when 200 OK body contains { error: { message, code } }", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			status: 200,
-			statusText: "OK",
-			json: () =>
-				Promise.resolve({
-					error: { message: "upstream stalled", code: "service_error" },
-				}),
-		} as unknown as Response);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(null) });
+		stubFetch(
+			jsonResponse({
+				error: { message: "upstream stalled", code: "service_error" },
+			}),
+		);
+		stubStoredKey(null);
 
-		await expect(
-			chatCompletionJson({ messages: [{ role: "user", content: "test" }] }),
-		).rejects.toThrow(UpstreamErrorBodyError);
+		await expect(chatCompletionJson({ messages: HELLO })).rejects.toThrow(
+			UpstreamErrorBodyError,
+		);
 
-		const err = await chatCompletionJson({
-			messages: [{ role: "user", content: "test" }],
-		}).catch((e: unknown) => e);
+		const err = await failedJsonCompletion();
 		expect(err).toBeInstanceOf(UpstreamErrorBodyError);
 		expect((err as UpstreamErrorBodyError).upstreamMessage).toBe(
 			"upstream stalled",
@@ -687,56 +479,38 @@ describe("chatCompletionJson", () => {
 	});
 
 	it("throws UpstreamErrorBodyError when 200 OK body has error alongside choices", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			status: 200,
-			statusText: "OK",
-			json: () =>
-				Promise.resolve({
-					error: { message: "partial failure", code: "partial" },
-					choices: [{ message: { content: "response" } }],
-				}),
-		} as unknown as Response);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(null) });
+		stubFetch(
+			jsonResponse({
+				error: { message: "partial failure", code: "partial" },
+				choices: [{ message: { content: "response" } }],
+			}),
+		);
+		stubStoredKey(null);
 
-		const err = await chatCompletionJson({
-			messages: [{ role: "user", content: "test" }],
-		}).catch((e: unknown) => e);
+		const err = await failedJsonCompletion();
 		expect(err).toBeInstanceOf(UpstreamErrorBodyError);
 	});
 
 	it("returns content normally when 200 OK with valid choices and no error", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			status: 200,
-			statusText: "OK",
-			json: () =>
-				Promise.resolve({
-					choices: [{ message: { content: "valid response" } }],
-				}),
-		} as unknown as Response);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(null) });
+		stubFetch(
+			jsonResponse({
+				choices: [{ message: { content: "valid response" } }],
+			}),
+		);
+		stubStoredKey(null);
 
 		const result = await chatCompletionJson({
-			messages: [{ role: "user", content: "test" }],
+			messages: HELLO,
 		});
 		expect(result.content).toBe("valid response");
 	});
 
 	it("preserves empty-body behavior when no error field present", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			ok: true,
-			status: 200,
-			statusText: "OK",
-			json: () => Promise.resolve({}),
-		} as unknown as Response);
-		vi.stubGlobal("fetch", mockFetch);
-		vi.stubGlobal("localStorage", { getItem: vi.fn().mockReturnValue(null) });
+		stubFetch(jsonResponse({}));
+		stubStoredKey(null);
 
 		const result = await chatCompletionJson({
-			messages: [{ role: "user", content: "test" }],
+			messages: HELLO,
 		});
 		expect(result.content).toBeNull();
 	});

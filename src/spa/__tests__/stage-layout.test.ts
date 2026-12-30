@@ -1,14 +1,8 @@
 // @ts-expect-error — node:fs types not in tsconfig
 import * as fs from "node:fs";
-// @ts-expect-error — node:path types not in tsconfig
-import * as path from "node:path";
-// @ts-expect-error — node:url types not in tsconfig
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const cssPath = path.join(__dirname, "../styles.css");
-const cssStr = fs.readFileSync(cssPath, "utf-8");
+const cssStr = fs.readFileSync("src/spa/styles.css", "utf-8");
 
 describe("#stage layout contract", () => {
 	it("uses min-height: 100dvh (not height: 100dvh) so the stage never collapses", () => {

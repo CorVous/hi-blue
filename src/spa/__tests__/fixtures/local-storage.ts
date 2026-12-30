@@ -60,8 +60,8 @@ export interface SeedSessionOptions {
 	buildState?: () => GameState | Promise<GameState>;
 }
 
-async function buildStaticSessionState(
-	objectiveTypes: ObjectiveType[] | undefined,
+export async function buildStaticSessionState(
+	objectiveTypes?: ObjectiveType[],
 ): Promise<GameState> {
 	const { buildSessionFromAssets } = await import("../../game/bootstrap.js");
 	return buildSessionFromAssets({

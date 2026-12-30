@@ -3,20 +3,23 @@
 Design notes for the three route renderers (`start.ts` → `#/start`,
 `game.ts` → `#/game`, `sessions.ts` → `#/sessions`), the game route's
 `game-bootstrap-flow.ts`, `game-chrome.ts`, `game-endgame.ts` and
-`transcript-lines.ts`, and the shared
-`archived-build-link.ts` and `dom.ts`. Each renderer owns what is visible for its route:
-it hides the other routes' screens and shows or hides the global chrome
-(`#stage > header`, `#topinfo`, `#banner`).
+`transcript-lines.ts`, and the shared `archived-build-link.ts`,
+`route-screens.ts`, `status-text.ts` and `dom.ts`. Each renderer owns what is
+visible for its route: it hides the other routes' screens and shows or hides
+the global chrome (`#stage > header`, `#topinfo`, `#banner`).
 
 ## Shared: route chrome
 
-- Routes show and hide screens through `setHidden` (in `dom.ts`), which sets
+- `showRouteScreen` (in `route-screens.ts`) is the one place that knows which
+  elements make up each route. Every renderer calls it on entry, so the rules
+  below for the global chrome and `#endgame` hold for all three routes.
+  `#cap-hit` is not part of it: only the sessions route hides it on entry.
+- It shows and hides screens through `setHidden` (in `dom.ts`), which sets
   `hidden` on every element a list of selectors finds and skips the ones
   that are missing, so a test fixture without some screen still renders.
 - The start route hides the global chrome (the dial-up login takes the whole
   viewport). The game and sessions routes therefore always un-hide it on
-  entry (`revealGameRouteChrome`, `showGlobalChrome`), because either can be
-  entered straight after the start route.
+  entry, because either can be entered straight after the start route.
 - Every route hides `#endgame`, and the game route shows it again only for a
   finished session. The endgame choices ("new daemons", "same daemons",
   "continue") leave through `renderApp`, so a route that forgot it would
@@ -28,7 +31,12 @@ it hides the other routes' screens and shows or hides the global chrome
   new game.
 - `sessions.ts` also paints the banner and topinfo itself (`paintBanner`,
   `paintTopInfo`). Without that, loading `#/sessions` directly leaves them
-  empty.
+  empty. It does not touch `#topinfo-mobile-status`; only the game route
+  paints that pill (`paintGameTopInfo`).
+- `status-text.ts` holds the wording that several views share: the new-room
+  status lines (the endgame's "same daemons" and "continue", and the picker's
+  "continue with new room") and the `(HTTP 401: …)` suffix that names an
+  upstream error.
 - `renderReasonBanner` (in `archived-build-link.ts`) paints the reason
   banner for both `start.ts` and `sessions.ts`. Each view passes its own
   message table. The helper also shows or hides the element: a reason with
@@ -96,8 +104,8 @@ it hides the other routes' screens and shows or hides the global chrome
   `.hot` status spans as markup, so it is assigned with `innerHTML`. As plain
   text the tags would show literally and the dial would lose its colours. The
   animation is skipped for `?skipDialup=1` and for `prefers-reduced-motion`.
-  `matchMedia` can throw in some test environments; that counts as "no
-  preference".
+  `matchMedia` is missing or throws in some test environments; that counts
+  as "no preference".
 - **jsdom tolerance.** `tryFocus` and `trySetCaret` (in `dom.ts`, shared with
   the game composer's mention caret) swallow errors because
   some jsdom and input configurations do not support `focus()` or
@@ -136,9 +144,8 @@ it hides the other routes' screens and shows or hides the global chrome
   The flow builds and saves the new game, then hands the session to that
   callback, which sets the `cached` record and re-enters `renderGame`. The
   flow never imports `game.ts`, so there is no cycle. The DOM helpers both
-  files need (route chrome, panel painting, spinners, topinfo, the stage load
-  state and the save warning) live in `game-chrome.ts`, which imports
-  neither.
+  files need (panel painting, spinners, topinfo, the stage load state and the
+  save warning) live in `game-chrome.ts`, which imports neither.
 - `renderGame` is a short entry point. It works on one `GameViewContext`
   holding the root, the composer elements, the search params, the dev hooks,
   the persona lookups and lockouts, and the round state (`roundInFlight`,
@@ -187,9 +194,8 @@ it hides the other routes' screens and shows or hides the global chrome
   to reach `game_ended` without meeting objectives through tool calls. The
   affordances are applied on every entry that has a session, including the
   recursive entry after bootstrap.
-- `?think=1` turns model reasoning back on for prompt tuning.
-  `BrowserLLMProvider` turns it off by default for routine daemon turns. The
-  flag works only on the dev host.
+- `?think=0` turns model reasoning off for comparison. `BrowserLLMProvider`
+  leaves it on by default (ADR 0017). The flag works only on the dev host.
 
 ### Session cache and the active pointer
 
@@ -209,10 +215,10 @@ it hides the other routes' screens and shows or hides the global chrome
   the caller already knows (the cached session's id, the ended session's
   id), and `stillActive()` is true while the active pointer still
   names that id. `playerLeftRoundSession`, `loadingFlowAbandoned` and
-  `playerLeftEndedSession` are built on it; the round check also compares
-  the cached `GameSession` object.
+  `playerLeftEndedSession` are built on it; the round check also compares the
+  `cached` record.
 - A round enters the endgame at most once without a guard flag:
-  `encodeRoundResult` emits at most one `game_ended` per round, and
+  `playRound` calls `enterEndgame` at most once per round, and
   `enterEndgame` releases the cached session, so no further round can run
   until a new session is mounted.
 - **Two tabs on one session.** localStorage is shared by every tab of the
@@ -268,13 +274,14 @@ it hides the other routes' screens and shows or hides the global chrome
 ### Bootstrap loading flow (`game-bootstrap-flow.ts`)
 
 - This runs when the player has just pressed CONNECT and a bootstrap is
-  pending. The session cannot be built until the content packs arrive, but
-  the player should see the main screen loading, not stay on the dial-up
-  screen. The screen goes through three states on `#stage[data-load-state]`:
+  pending. The session cannot be built until the content packs arrive, but the
+  player should see the main screen loading, not stay on the dial-up screen.
+  The screen goes through three states on `#stage[data-load-state]`:
   `loading-daemons`, then `generating-room` once personas arrive, then
   `stable`, which removes the attribute and restores the fully bright look.
-  `renderLoadingTopInfo` paints the topinfo until the session exists.
-  `refreshTopInfo` takes over after that and resets the mobile status pill.
+  `paintLoadState` sets that attribute and paints the topinfo until the
+  session exists. `refreshTopInfo` takes over after that and resets the mobile
+  status pill.
 - **Only for an empty session.** The bootstrap is used only when
   `loadActiveSession()` returns `none`, which means a session id was minted
   but nothing has been saved under it yet. Only then is it safe to build and
@@ -313,16 +320,16 @@ it hides the other routes' screens and shows or hides the global chrome
   `refreshComposerState` decides whether Send is enabled. A failed save's
   warning is shown after that entry, because each entry first hides
   `#persistence-warning`.
-- **One flow per bootstrap and session.** `renderBootstrapLoadingFlow`
-  records a `LoadingFlow` (the session id active when it started, the pending
-  bootstrap, its timers, and what blocks the screen: the cap-hit panel, the
-  recovery banner, or nothing) in the module-level `loadingFlow`. The route
-  is re-entered during loading whenever the player toggles the picker. A
-  re-entry for the same pending bootstrap and session only reveals the route
-  chrome again (`revealRunningLoadingFlow`), restoring the cap-hit panel or
-  the recovery banner the flow was showing. Starting a second flow instead
-  added a second set of spinner and wipe timers and a second 300 s timeout.
-  Regenerate keeps the flow and swaps in the new pending bootstrap.
+- **One flow per bootstrap and session.** `startLoadingFlow` records a
+  `LoadingFlow` (the session id active when it started, the pending bootstrap,
+  its timers, and what blocks the screen: the cap-hit panel, the recovery
+  banner, or nothing) in the module-level `loadingFlow`. The route is
+  re-entered during loading whenever the player toggles the picker. A re-entry
+  for the same pending bootstrap and session only shows the route again, with
+  the cap-hit panel or the recovery banner the flow was showing
+  (`showWhatBlocksFlow`). Starting a second flow instead added a second set of
+  spinner and wipe timers and a second 300 s timeout. Regenerate keeps the
+  flow and swaps in the new pending bootstrap.
 - **A flow the player left behind does nothing.** The bootstrap promise
   outlives the screen that started it: after a timeout the player can
   abandon and land on the start screen with a fresh session and a fresh
@@ -346,19 +353,21 @@ it hides the other routes' screens and shows or hides the global chrome
   malformed. A failed regenerate repaints the copy for its own error. Regenerate calls `restartContentPacks()`, which keeps the
   cached personas. If the recovery DOM is missing, the flow clears the
   session and sends the player to the start route with reason `broken`.
-- `dropListenersByCloning` (in `dom.ts`, shared with the sessions picker's
-  `#sessions-new` button) replaces an element with a clone of itself, which
-  drops every listener on it, and returns the clone. The regenerate wiring
-  keeps that returned clone, so `runRegenerate` disables the button the
-  player can see while the content packs regenerate. It once disabled the
+- `dropListenersByCloning` (in `dom.ts`, shared with the endgame buttons and
+  the sessions picker's `#sessions-new` button) replaces the element a
+  selector finds with a clone of itself, which drops every listener on it,
+  and returns the clone.
+- **The regenerate button.** `wireRecoveryControls` runs once per flow, at the
+  first failure. `setRegenerateDisabled` looks the button up by selector each
+  time, so it acts on the button the player can see; the view once disabled a
   detached original instead, which left the visible button clickable during
-  regeneration. Only a retryable failure enables it again, because that is
-  the only exit that shows the recovery banner for another attempt. A cap
-  hit hides the banner behind `#cap-hit` and leaves the button disabled. A
-  success runs `dismissStaleBootstrapRecovery`, which has already swapped the
-  button for a clone, so re-enabling the captured one would only touch a
-  detached element; `wireRegenerateButton` enables the button again whenever
-  the banner is next shown.
+  regeneration. The button is disabled while the content packs regenerate.
+  Only a failure that shows the recovery banner enables it again. A cap hit
+  shows `#cap-hit` instead and leaves the button disabled, and a success runs
+  `dismissStaleBootstrapRecovery`.
+- **First and later failures share one path** (`handleBootstrapFailure`). The
+  dev inspector is the exception: it is repainted only after the first
+  failure, not after a failed regenerate.
 
 ### Restore path
 
@@ -413,25 +422,25 @@ it hides the other routes' screens and shows or hides the global chrome
   - `action_log`: the dev inspector replaced it.
 - **`message` events.** A message from the player is skipped
   (`playerLineAlreadyPaintedAtSubmit`), because `beginRound` painted it at
-  submit time and painting it again would duplicate it. Only
-  daemon-to-player messages are painted. They are not paced: since #213,
-  daemon speech goes through tool calls and the encoder emits one complete
-  `message` per turn, so pacing would only slow tests without making
-  streaming feel better.
+  submit time and painting it again would duplicate it. Only daemon-to-player
+  messages are painted. They are not paced: since #213, daemon speech goes
+  through tool calls and the encoder emits one complete `message` per turn, so
+  pacing would only slow tests without making streaming feel better.
 - **One line per message.** A daemon message stays in a single `.msg-line`
   even if it contains `\n`, so the strip-card preview can show it as one
   truncated line. A message arrives whole, so it is painted with the same
-  `transcriptMessageLine` that rebuilds restored transcripts and the
-  endgame's final lines. The view used to accumulate streamed tokens in
-  `line.dataset.body` and re-render the line on each one; that path went
-  with token streaming.
-- **`game_ended`.** The event only marks the round as the last one. After the
-  events loop the final state is saved, topinfo is repainted so the turn
+  `transcriptMessageLine` that paints the player's own line at submit and
+  rebuilds restored transcripts and the endgame's final lines. The view used
+  to accumulate streamed tokens in `line.dataset.body` and re-render the line
+  on each one; that path went with token streaming.
+- **`game_ended`.** The view skips the event and reads `result.gameEnded`,
+  which is what makes the encoder emit it. The final state is saved first,
+  then the events loop paints the round, topinfo is repainted so the turn
   counter shows the final round, and then `enterEndgame` runs with that state.
   It captures the state for the endgame buttons and releases the cached
-  session (`cached` goes back to null), so any later submit does nothing. It also disables the prompt, and
-  `mountSessionView` enables it again on every entry, so the prompt works in
-  the game an endgame choice leads to.
+  session (`cached` goes back to null), so any later submit does nothing. It
+  also disables the prompt, and `mountSessionView` enables it again on every
+  entry, so the prompt works in the game an endgame choice leads to.
 - **The endgame screen (#576).** The subtitle comes from `outcome`: a win says
   "You have completed the objectives." and the budget-exhausted ending says
   "You have hit your budget." Both lines are the product owner's wording. The
@@ -493,25 +502,24 @@ it hides the other routes' screens and shows or hides the global chrome
 - **Endgame choices act on the ended session, not the active one.** "Same
   daemons" and "continue" wait for a content-pack generation that can take
   minutes, and meanwhile the player can open the picker and load another
-  session. Each choice therefore carries the ended session's id
-  (`EndgameChoice`) and, after every await, gives up without touching storage
-  or routing if the active pointer no longer names it
-  (`playerLeftEndedSession`). "Same daemons" builds the new room first, then
-  archives the ended session, saves the room under a freshly minted id
-  (`mintSessionId` plus `saveActiveSession`'s `sessionId` option), and only
-  then removes the ended session (`rmSession`, never `clearActiveSession`,
-  which deletes whatever is active) and moves the pointer. Building first
-  means giving up leaves nothing half-done. "Continue" saves under the ended
-  session's own id. It copies the ended game's conversation logs into the new
-  room through `continueLogsInNewRoom`, which also starts the room at the
-  round the old one would have played next, after every old log entry (so
-  the TURN in topinfo keeps counting without skipping a number), before
-  appending the new-room broadcast, and saves with
+  session. Each choice therefore carries the ended session's id (`EndedGame`)
+  and, after every await, gives up without touching storage or routing if the
+  active pointer no longer names it (`playerLeftEndedSession`). "Same daemons"
+  builds the new room first, then archives the ended session, saves the room
+  under a freshly minted id (`mintSessionId` plus `saveActiveSession`'s
+  `sessionId` option), and only then removes the ended session (`rmSession`,
+  never `clearActiveSession`, which deletes whatever is active) and moves the
+  pointer. Building first means giving up leaves nothing half-done. "Continue"
+  saves under the ended session's own id. It copies the ended game's
+  conversation logs into the new room through `continueLogsInNewRoom`, which
+  also starts the room at the round the old one would have played next, after
+  every old log entry (so the TURN in topinfo keeps counting without skipping
+  a number), before appending the new-room broadcast, and saves with
   `saveActiveSession`'s `advanceEpoch` option, because CONTEXT.md defines
   Continue as the same Session with its logs appended and its Epoch
   incremented. A fresh room's empty logs saved under the old epoch would wipe
-  every Daemon's memory while the topinfo still showed the old epoch. "New daemons" removes the ended session only after
-  `archiveSession` succeeds.
+  every Daemon's memory while the topinfo still showed the old epoch. "New
+  daemons" removes the ended session only after `archiveSession` succeeds.
 - **A torn final save is discarded, not archived.** `archiveSession` refuses
   a session whose `saving` marker is still there, and nothing on the
   endgame screen can clear it, so every click on "new daemons" or "same
@@ -529,28 +537,30 @@ it hides the other routes' screens and shows or hides the global chrome
   `#endgame-choice-status` and enables the choice buttons again. Before, a
   failed archive still deleted the session, so the only copy of the finished
   game was lost.
-- State is saved after the events loop, including on the round that ends the
-  game. Before #576 the final round was not saved, so the stored session ended
-  one round early, with `isComplete: false` and the winning Objective still
+- State is saved after every round, including the round that ends the game.
+  Before #576 the final round was not saved, so the stored session ended one
+  round early, with `isComplete: false` and the winning Objective still
   pending.
-- **The player can leave the round's session while it runs.** A round takes
-  as long as the daemons do, and meanwhile the picker can `[ load ]` another
+- **The player can leave the round's session while it runs.** A round takes as
+  long as the daemons do, and meanwhile the picker can `[ load ]` another
   session, `[ + new session ]` can mint one, or `[ rm ]` can delete this one.
-  `submitRound` records the round's owner at submit: a copy of the `cached`
-  record (the `GameSession`, its id token and the `lastSavedAt` the save
-  expects). After `submitMessage` returns, `playerLeftRoundSession` checks
-  that `cached` and the active pointer still name that owner. If not, the view
-  paints nothing and enters no endgame, because the panels and the endgame
-  now belong to another session. `saveRoundLeftBehind` still saves the
-  finished round under the owner's own id (`saveActiveSession`'s `sessionId`
-  option), so the round is not lost, unless the session was removed, in which
-  case the round is dropped. If the cached session is still the owner's (the
-  player came back to it, or moved to a fresh session on the start route), it
-  is released so the next entry restores the saved round, and the route is
-  re-entered at once when the owner is on screen again. A failure in a round
-  the player left is not reported on the session they are now looking at.
-  `enterEndgame` takes the ended session's id from its caller for the same
-  reason, instead of reading the active pointer.
+  `submitRound` holds on to the round's owner: the `cached` record that was
+  current at submit (the `GameSession`, its id token and the `lastSavedAt` the
+  save expects). Loading or adopting a session always creates a new record, so
+  comparing the record itself tells whether the player is still in it. After
+  `submitMessage` returns, `playerLeftRoundSession` checks that `cached` and
+  the active pointer still name that owner. If not, the view paints nothing
+  and enters no endgame, because the panels and the endgame now belong to
+  another session. `saveRoundLeftBehind` still saves the finished round under
+  the owner's own id (`saveActiveSession`'s `sessionId` option), so the round
+  is not lost, unless the session was removed, in which case the round is
+  dropped. If the cached session is still the owner's (the player came back to
+  it, or moved to a fresh session on the start route), it is released so the
+  next entry restores the saved round, and the route is re-entered at once
+  when the owner is on screen again. A failure in a round the player left is
+  not reported on the session they are now looking at. `enterEndgame` takes
+  the ended session's id from its caller for the same reason, instead of
+  reading the active pointer.
 - **A failed round gives the message back.** `beginRound` resets the prompt
   to `*<addressee> ` and paints the player's `.msg-you` line before the round
   runs. When the round throws (in the session the player is still on), the

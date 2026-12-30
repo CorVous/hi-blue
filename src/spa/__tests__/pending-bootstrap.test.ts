@@ -1,21 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AiId, AiPersona, ContentPack } from "../game/types.js";
+import type { AiId, AiPersona } from "../game/types.js";
 import { awaitIgnoringRejection } from "./fixtures/await-ignoring-rejection.js";
-import { STATIC_CONTENT_PACKS } from "./fixtures/static-content-packs.js";
+import {
+	assetSplit,
+	hangingSplit,
+	mockBootstrap,
+} from "./fixtures/mock-bootstrap.js";
+import { STATIC_GENERATED_PACKS } from "./fixtures/static-content-packs.js";
 import { STATIC_PERSONAS } from "./fixtures/static-personas.js";
-
-const STATIC_CONTENT_PACK = STATIC_CONTENT_PACKS[0];
-if (!STATIC_CONTENT_PACK) {
-	throw new Error("STATIC_CONTENT_PACKS[0] is undefined");
-}
-
-const STATIC_CONTENT: {
-	packsA: ContentPack[];
-	packsB: ContentPack[];
-} = {
-	packsA: [STATIC_CONTENT_PACK],
-	packsB: [STATIC_CONTENT_PACK],
-};
 
 describe("pending-bootstrap.ts", () => {
 	afterEach(async () => {
@@ -23,20 +15,12 @@ describe("pending-bootstrap.ts", () => {
 			"../game/pending-bootstrap.js"
 		);
 		clearPendingBootstrap();
+		vi.doUnmock("../game/bootstrap.js");
+		vi.resetModules();
 	});
 
 	it("getCachedPersonas() returns the resolved personas after personasPromise settles", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap();
 
 		const { startBootstrap, getCachedPersonas } = await import(
 			"../game/pending-bootstrap.js"
@@ -54,21 +38,21 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("getCachedPersonas() returns personas even when status is 'failed' (content packs failed)", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.reject(
-					new Error("content pack generation failed"),
-				),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.reject(
-					new Error("content pack generation failed"),
-				),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap({
+			generateNewGameAssetsSplit: () =>
+				assetSplit({
+					contentPacksPromise: Promise.reject(
+						new Error("content pack generation failed"),
+					),
+				}),
+			generateContentPacksOnlySplit: (personas) =>
+				assetSplit({
+					personasPromise: Promise.resolve(personas),
+					contentPacksPromise: Promise.reject(
+						new Error("content pack generation failed"),
+					),
+				}),
+		});
 
 		const { startBootstrap, getCachedPersonas } = await import(
 			"../game/pending-bootstrap.js"
@@ -85,17 +69,7 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("restartContentPacks() reuses cached personas without re-generating", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap();
 
 		const { startBootstrap, getCachedPersonas, restartContentPacks } =
 			await import("../game/pending-bootstrap.js");
@@ -115,17 +89,14 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("restartContentPacks() falls back to startBootstrap when no personas cached", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.reject(new Error("persona synthesis failed")),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap({
+			generateNewGameAssetsSplit: () =>
+				assetSplit({
+					personasPromise: Promise.reject(
+						new Error("persona synthesis failed"),
+					),
+				}),
+		});
 
 		const { startBootstrap, getCachedPersonas, restartContentPacks } =
 			await import("../game/pending-bootstrap.js");
@@ -142,17 +113,7 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("clearPendingBootstrap() wipes cached personas", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap();
 
 		const { startBootstrap, getCachedPersonas, clearPendingBootstrap } =
 			await import("../game/pending-bootstrap.js");
@@ -168,8 +129,6 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("recordPendingCall sets callName + startedAtMs", async () => {
-		vi.resetModules();
-
 		const { recordPendingCall, getPendingCallMeta } = await import(
 			"../game/pending-bootstrap.js"
 		);
@@ -188,8 +147,6 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("recordPendingRetry increments retryCount and stores lastError", async () => {
-		vi.resetModules();
-
 		const { recordPendingCall, recordPendingRetry, getPendingCallMeta } =
 			await import("../game/pending-bootstrap.js");
 
@@ -210,8 +167,6 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("clearPendingBootstrap clears meta", async () => {
-		vi.resetModules();
-
 		const { recordPendingCall, clearPendingBootstrap, getPendingCallMeta } =
 			await import("../game/pending-bootstrap.js");
 
@@ -228,17 +183,7 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("startBootstrap calls recordPendingCall('persona-synthesis') synchronously", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap();
 
 		const { startBootstrap, getPendingCallMeta } = await import(
 			"../game/pending-bootstrap.js"
@@ -253,17 +198,7 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("startBootstrap calls recordPendingCall('content-pack') when personas resolve", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap();
 
 		const { startBootstrap, getPendingCallMeta } = await import(
 			"../game/pending-bootstrap.js"
@@ -279,17 +214,14 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("startBootstrap calls recordPendingRetry when personas fail", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.reject(new Error("persona generation failed")),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap({
+			generateNewGameAssetsSplit: () =>
+				assetSplit({
+					personasPromise: Promise.reject(
+						new Error("persona generation failed"),
+					),
+				}),
+		});
 
 		const { startBootstrap, getPendingCallMeta } = await import(
 			"../game/pending-bootstrap.js"
@@ -305,17 +237,7 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("restartContentPacks calls recordPendingCall('content-pack') synchronously", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap();
 
 		const { startBootstrap, restartContentPacks, getPendingCallMeta } =
 			await import("../game/pending-bootstrap.js");
@@ -334,19 +256,15 @@ describe("pending-bootstrap.ts", () => {
 	});
 
 	it("restartContentPacks calls recordPendingRetry when content packs fail", async () => {
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: (_personas: Record<AiId, AiPersona>) => ({
-				personasPromise: Promise.resolve(_personas),
-				contentPacksPromise: Promise.reject(
-					new Error("content pack generation failed"),
-				),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap({
+			generateContentPacksOnlySplit: (personas) =>
+				assetSplit({
+					personasPromise: Promise.resolve(personas),
+					contentPacksPromise: Promise.reject(
+						new Error("content pack generation failed"),
+					),
+				}),
+		});
 
 		const { startBootstrap, restartContentPacks, getPendingCallMeta } =
 			await import("../game/pending-bootstrap.js");
@@ -365,17 +283,13 @@ describe("pending-bootstrap.ts", () => {
 
 	it("a persona failure that also rejects the content packs counts one retry", async () => {
 		const failure = new Error("persona generation failed");
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise: Promise.reject(failure),
-				contentPacksPromise: Promise.reject(failure),
-			}),
-			generateContentPacksOnlySplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap({
+			generateNewGameAssetsSplit: () =>
+				assetSplit({
+					personasPromise: Promise.reject(failure),
+					contentPacksPromise: Promise.reject(failure),
+				}),
+		});
 
 		const { startBootstrap, getPendingCallMeta } = await import(
 			"../game/pending-bootstrap.js"
@@ -395,17 +309,15 @@ describe("pending-bootstrap.ts", () => {
 				rejectPersonas = reject;
 			},
 		);
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: () => ({
-				personasPromise,
-				contentPacksPromise: personasPromise.then(() => STATIC_CONTENT),
-			}),
-			generateContentPacksOnlySplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		mockBootstrap({
+			generateNewGameAssetsSplit: () =>
+				assetSplit({
+					personasPromise,
+					contentPacksPromise: personasPromise.then(
+						() => STATIC_GENERATED_PACKS,
+					),
+				}),
+		});
 
 		const { startBootstrap, clearPendingBootstrap, getPendingCallMeta } =
 			await import("../game/pending-bootstrap.js");
@@ -421,20 +333,12 @@ describe("pending-bootstrap.ts", () => {
 
 	it("hands the bootstrap an abort signal that clearPendingBootstrap aborts", async () => {
 		let receivedSignal: AbortSignal | undefined;
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: (opts?: { signal?: AbortSignal }) => {
+		mockBootstrap({
+			generateNewGameAssetsSplit: (opts) => {
 				receivedSignal = opts?.signal;
-				return {
-					personasPromise: new Promise(() => {}),
-					contentPacksPromise: new Promise(() => {}),
-				};
+				return hangingSplit();
 			},
-			generateContentPacksOnlySplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		});
 
 		const { startBootstrap, clearPendingBootstrap } = await import(
 			"../game/pending-bootstrap.js"
@@ -448,20 +352,12 @@ describe("pending-bootstrap.ts", () => {
 
 	it("failPendingBootstrap aborts a stalled bootstrap so the next restart starts fresh", async () => {
 		const signals: AbortSignal[] = [];
-		vi.doMock("../game/bootstrap.js", () => ({
-			generateNewGameAssetsSplit: (opts?: { signal?: AbortSignal }) => {
+		mockBootstrap({
+			generateNewGameAssetsSplit: (opts) => {
 				if (opts?.signal) signals.push(opts.signal);
-				return {
-					personasPromise: new Promise(() => {}),
-					contentPacksPromise: new Promise(() => {}),
-				};
+				return hangingSplit();
 			},
-			generateContentPacksOnlySplit: () => ({
-				personasPromise: Promise.resolve(STATIC_PERSONAS),
-				contentPacksPromise: Promise.resolve(STATIC_CONTENT),
-			}),
-		}));
-		vi.resetModules();
+		});
 
 		const { startBootstrap, failPendingBootstrap, restartContentPacks } =
 			await import("../game/pending-bootstrap.js");

@@ -1,4 +1,4 @@
-import { type LoadState, topInfoStatus } from "../bbs-chrome.js";
+import { type LoadState, paintBanner } from "../bbs-chrome.js";
 import {
 	BOOTSTRAP_LOADING_TIMEOUT_MS,
 	buildSessionFromAssets,
@@ -19,35 +19,39 @@ import {
 	type ActiveSessionToken,
 	captureActiveSession,
 	clearActiveSession,
-	getActiveSessionId,
 	loadActiveSession,
 	saveActiveSession,
 } from "../persistence/session-storage.js";
 import { renderApp } from "../render-app.js";
-import { dropListenersByCloning } from "./dom.js";
+import { dropListenersByCloning, setHidden } from "./dom.js";
 import {
+	activeSessionLabel,
 	animateSpinners,
 	appendPanelSpinners,
 	hidePersistenceWarning,
-	paintBannerOnce,
+	paintGameTopInfo,
 	paintPersonaPanels,
-	paintTopInfo,
-	revealGameRouteChrome,
-	setGameSurfaceHidden,
 	setStageLoadState,
 	showPersistenceWarning,
-	UNKNOWN_SESSION_ID,
 } from "./game-chrome.js";
+import {
+	setCapHitHidden,
+	setGameSurfaceHidden,
+	showRouteScreen,
+} from "./route-screens.js";
 
 const LOADING_PLACEHOLDER = "loading…";
 const PANEL_SPINNER_SELECTOR = ".panel-name .panel-spinner";
+const RECOVERY_SELECTOR = "#bootstrap-recovery";
+const REGENERATE_SELECTOR = "#bootstrap-recovery-regen";
+const ABANDON_SELECTOR = "#bootstrap-recovery-abandon";
 const BRIGHTNESS_WIPE_TAU_MS = 60_000;
 const BRIGHTNESS_WIPE_MAX_PCT = 99;
 export const NEW_GAME_EPOCH = 1;
 
 interface LoadingTimers {
-	spinnerInterval: ReturnType<typeof setInterval> | undefined;
-	wipeRaf: ReturnType<typeof requestAnimationFrame> | undefined;
+	spinnerInterval?: ReturnType<typeof setInterval>;
+	wipeRaf?: number;
 }
 
 interface LoadingFlow {
@@ -58,34 +62,29 @@ interface LoadingFlow {
 	adopt: AdoptBootstrappedSession;
 }
 
-export interface BootstrapFlowView {
+interface BootstrapFlowView {
 	root: HTMLElement;
 	doc: Document;
 	promptInput: HTMLInputElement;
 	sendBtn: HTMLButtonElement;
-	capHitEl: HTMLElement | null;
-	persistenceWarningEl: HTMLElement | null;
 	dev: {
 		showPendingBootstrap(root: HTMLElement, pending: PendingBootstrap): void;
 	};
 }
 
-export type AdoptBootstrappedSession = (
+type AdoptBootstrappedSession = (
 	built: GameSession,
 	sessionId: string | null,
 ) => Promise<void>;
 
 let loadingFlow: LoadingFlow | null = null;
 
-function renderLoadingTopInfo(doc: Document, state: LoadState): void {
-	paintTopInfo(
+function paintLoadState(doc: Document, state: LoadState): void {
+	setStageLoadState(doc, state);
+	paintGameTopInfo(
 		doc,
-		{
-			sessionId: getActiveSessionId() ?? UNKNOWN_SESSION_ID,
-			epoch: NEW_GAME_EPOCH,
-			turn: 0,
-		},
-		topInfoStatus(state),
+		{ sessionId: activeSessionLabel(), epoch: NEW_GAME_EPOCH, turn: 0 },
+		state,
 	);
 }
 
@@ -108,11 +107,7 @@ function withBootstrapTimeout<T>(
 			reject(err);
 		}, BOOTSTRAP_LOADING_TIMEOUT_MS);
 	});
-	return Promise.race([work, timeout]).finally(() => {
-		if (timeoutId !== undefined) {
-			clearTimeout(timeoutId);
-		}
-	});
+	return Promise.race([work, timeout]).finally(() => clearTimeout(timeoutId));
 }
 
 export function enterBootstrapLoading(
@@ -120,31 +115,21 @@ export function enterBootstrapLoading(
 	pending: PendingBootstrap,
 	adopt: AdoptBootstrappedSession,
 ): Promise<void> {
-	const runningFlow = runningLoadingFlowFor(pending);
-	if (!runningFlow) return renderBootstrapLoadingFlow(ctx, pending, adopt);
-	revealRunningLoadingFlow(ctx, runningFlow);
-	return Promise.resolve();
+	showRouteScreen(ctx.doc, "game");
+	paintBanner(ctx.doc);
+	const running = loadingFlow;
+	if (running?.pending === pending && !loadingFlowAbandoned(running)) {
+		showWhatBlocksFlow(ctx.doc, running);
+		return Promise.resolve();
+	}
+	return startLoadingFlow(ctx, pending, adopt);
 }
 
-function runningLoadingFlowFor(pending: PendingBootstrap): LoadingFlow | null {
-	const running =
-		loadingFlow !== null &&
-		loadingFlow.pending === pending &&
-		loadingFlow.session.stillActive();
-	return running ? loadingFlow : null;
-}
-
-function revealRunningLoadingFlow(
-	ctx: BootstrapFlowView,
-	flow: LoadingFlow,
-): void {
-	const { doc } = ctx;
-	revealGameRouteChrome(doc);
-	paintBannerOnce(doc);
+function showWhatBlocksFlow(doc: Document, flow: LoadingFlow): void {
 	if (flow.blockedBy === null) return;
 	setGameSurfaceHidden(doc, true);
-	if (flow.blockedBy === "cap-hit") ctx.capHitEl?.removeAttribute("hidden");
-	else doc.querySelector("#bootstrap-recovery")?.removeAttribute("hidden");
+	if (flow.blockedBy === "cap-hit") setCapHitHidden(doc, false);
+	else setHidden(doc, [RECOVERY_SELECTOR], false);
 }
 
 function loadingFlowAbandoned(flow: LoadingFlow): boolean {
@@ -155,49 +140,48 @@ function forgetLoadingFlow(flow: LoadingFlow): void {
 	if (loadingFlow === flow) loadingFlow = null;
 }
 
-function renderBootstrapLoadingFlow(
+function startLoadingFlow(
 	ctx: BootstrapFlowView,
 	pending: PendingBootstrap,
 	adopt: AdoptBootstrappedSession,
 ): Promise<void> {
 	const { doc } = ctx;
-	revealGameRouteChrome(doc);
-	paintBannerOnce(doc);
-	resetPanelsToEmptyShells(doc.querySelectorAll<HTMLElement>(".ai-panel"));
-
+	resetPanelsToEmptyShells(doc);
 	showComposerAsLoading(ctx.promptInput);
 	ctx.sendBtn.disabled = true;
-
-	setStageLoadState(doc, "loading-daemons");
-	renderLoadingTopInfo(doc, "loading-daemons");
+	paintLoadState(doc, "loading-daemons");
 	ctx.dev.showPendingBootstrap(ctx.root, pending);
 
 	const flow: LoadingFlow = {
 		session: captureActiveSession(),
 		pending,
-		timers: { spinnerInterval: undefined, wipeRaf: undefined },
+		timers: {},
 		blockedBy: null,
 		adopt,
 	};
 	loadingFlow = flow;
-	return runBootstrapChain(ctx, flow).catch((err: unknown) =>
-		handleBootstrapFailure(ctx, flow, err),
-	);
+	return runBootstrapChain(ctx, flow).catch((err: unknown) => {
+		if (!loadingFlowAbandoned(flow)) {
+			ctx.dev.showPendingBootstrap(ctx.root, pending);
+			wireRecoveryControls(ctx, flow);
+		}
+		handleBootstrapFailure(ctx, flow, err);
+	});
 }
 
-function resetPanelsToEmptyShells(panelEls: NodeListOf<HTMLElement>): void {
-	for (const panel of panelEls) {
+function resetPanelsToEmptyShells(doc: Document): void {
+	for (const panel of doc.querySelectorAll<HTMLElement>(".ai-panel")) {
 		panel.removeAttribute("data-ai");
 		panel.style.removeProperty("--panel-color");
-		for (const lbl of panel.querySelectorAll<HTMLElement>(".panel-name")) {
-			lbl.textContent = "";
+		for (const labelEl of panel.querySelectorAll(".panel-name")) {
+			labelEl.textContent = "";
 		}
 		const transcript = panel.querySelector<HTMLElement>(".transcript");
 		if (transcript) {
 			transcript.dataset.transcript = "";
 			transcript.textContent = "";
 		}
-		const budgetEl = panel.querySelector<HTMLSpanElement>(".panel-budget");
+		const budgetEl = panel.querySelector<HTMLElement>(".panel-budget");
 		if (budgetEl) {
 			budgetEl.dataset.budget = "";
 			budgetEl.textContent = "";
@@ -215,16 +199,17 @@ function runBootstrapChain(
 	flow: LoadingFlow,
 ): Promise<void> {
 	const { pending } = flow;
-	const bootstrapPromise = pending.personasPromise
-		.then((personas) => {
-			enterGeneratingRoom(ctx, flow, personas);
-			return pending.contentPacksPromise.then((packs) =>
-				newGameAssets(personas, packs),
-			);
-		})
-		.then((assets) => handOverBootstrappedSession(ctx, flow, assets));
-
-	return withBootstrapTimeout(bootstrapPromise, (err) =>
+	const buildAndHandOver = async (): Promise<void> => {
+		const personas = await pending.personasPromise;
+		enterGeneratingRoom(ctx, flow, personas);
+		const packs = await pending.contentPacksPromise;
+		await handOverBootstrappedSession(
+			ctx,
+			flow,
+			newGameAssets(personas, packs),
+		);
+	};
+	return withBootstrapTimeout(buildAndHandOver(), (err) =>
 		failPendingBootstrap(pending, err),
 	);
 }
@@ -236,39 +221,21 @@ function enterGeneratingRoom(
 ): void {
 	if (loadingFlowAbandoned(flow)) return;
 	const { doc } = ctx;
-	paintLoadingPersonaPanels(doc, personas);
-	setStageLoadState(doc, "generating-room");
-	renderLoadingTopInfo(doc, "generating-room");
+	paintPersonaPanels(doc, personas, appendPanelSpinners);
+	paintLoadState(doc, "generating-room");
 	ctx.dev.showPendingBootstrap(ctx.root, flow.pending);
-	startLoadingSpinners(doc, flow.timers);
-	startBrightnessWipe(doc, flow.timers);
-}
-
-function paintLoadingPersonaPanels(
-	doc: Document,
-	personas: Record<AiId, AiPersona>,
-): void {
-	paintPersonaPanels(doc, personas, (panel) => {
-		appendPanelSpinners(panel);
-	});
-}
-
-function startLoadingSpinners(doc: Document, timers: LoadingTimers): void {
-	timers.spinnerInterval = animateSpinners(() =>
+	flow.timers.spinnerInterval = animateSpinners(() =>
 		doc.querySelectorAll<HTMLElement>(PANEL_SPINNER_SELECTOR),
 	);
-}
-
-function nowMs(): number {
-	return typeof performance !== "undefined" ? performance.now() : Date.now();
+	startBrightnessWipe(doc, flow.timers);
 }
 
 function startBrightnessWipe(doc: Document, timers: LoadingTimers): void {
 	const stageEl = doc.querySelector<HTMLElement>("#stage");
 	if (!stageEl) return;
-	const startTs = nowMs();
+	const startTs = performance.now();
 	const tick = (): void => {
-		const elapsed = nowMs() - startTs;
+		const elapsed = performance.now() - startTs;
 		const eased = 1 - Math.exp(-elapsed / BRIGHTNESS_WIPE_TAU_MS);
 		const pct = Math.min(BRIGHTNESS_WIPE_MAX_PCT, Math.max(0, eased * 100));
 		stageEl.style.setProperty("--fill-pct", `${pct.toFixed(2)}%`);
@@ -277,39 +244,28 @@ function startBrightnessWipe(doc: Document, timers: LoadingTimers): void {
 	timers.wipeRaf = requestAnimationFrame(tick);
 }
 
-function cleanupLoadingTimers(timers: LoadingTimers): void {
-	if (timers.spinnerInterval) {
-		clearInterval(timers.spinnerInterval);
-		timers.spinnerInterval = undefined;
-	}
-	if (timers.wipeRaf !== undefined) {
-		cancelAnimationFrame(timers.wipeRaf);
-		timers.wipeRaf = undefined;
-	}
+function stopLoadingTimers({ spinnerInterval, wipeRaf }: LoadingTimers): void {
+	clearInterval(spinnerInterval);
+	if (wipeRaf !== undefined) cancelAnimationFrame(wipeRaf);
 }
 
 function removeAllPanelSpinners(doc: Document): void {
-	for (const spinnerEl of doc.querySelectorAll<HTMLElement>(
-		PANEL_SPINNER_SELECTOR,
-	)) {
+	for (const spinnerEl of doc.querySelectorAll(PANEL_SPINNER_SELECTOR)) {
 		spinnerEl.remove();
 	}
 }
 
-function handOverBootstrappedSession(
+async function handOverBootstrappedSession(
 	ctx: BootstrapFlowView,
 	flow: LoadingFlow,
 	assets: NewGameAssets,
-): Promise<void> | undefined {
+): Promise<void> {
 	const { doc } = ctx;
-	cleanupLoadingTimers(flow.timers);
+	stopLoadingTimers(flow.timers);
 	forgetLoadingFlow(flow);
 	if (loadingFlowAbandoned(flow)) return;
-	const gameSessionRng = getSpikeRng("gameSession");
-	const built = buildSessionFromAssets(
-		assets,
-		gameSessionRng ? { rng: gameSessionRng } : undefined,
-	);
+	const rng = getSpikeRng("gameSession");
+	const built = buildSessionFromAssets(assets, rng ? { rng } : undefined);
 
 	const bootstrapInvalidatedMidFlight = loadActiveSession().kind !== "none";
 	if (bootstrapInvalidatedMidFlight) {
@@ -329,54 +285,14 @@ function handOverBootstrappedSession(
 	ctx.promptInput.placeholder = "";
 
 	const rendered = flow.adopt(built, flow.session.id);
-	if (!saveResult.ok) {
-		showPersistenceWarning(ctx.persistenceWarningEl, saveResult.reason);
-	}
-	return rendered;
+	if (!saveResult.ok) showPersistenceWarning(doc, saveResult.reason);
+	await rendered;
 }
 
 function dismissStaleBootstrapRecovery(doc: Document): void {
-	const recoveryEl = doc.querySelector<HTMLElement>("#bootstrap-recovery");
-	if (!recoveryEl) return;
-	recoveryEl.setAttribute("hidden", "");
-	const staleRegenBtn = doc.querySelector<HTMLButtonElement>(
-		"#bootstrap-recovery-regen",
-	);
-	if (staleRegenBtn) dropListenersByCloning(staleRegenBtn);
-	const staleAbandonLink = doc.querySelector<HTMLAnchorElement>(
-		"#bootstrap-recovery-abandon",
-	);
-	if (staleAbandonLink) dropListenersByCloning(staleAbandonLink);
-}
-
-function failedFlowAbandoned(flow: LoadingFlow): boolean {
-	cleanupLoadingTimers(flow.timers);
-	if (!loadingFlowAbandoned(flow)) return false;
-	forgetLoadingFlow(flow);
-	return true;
-}
-
-function blockFlowOnCapHit(
-	ctx: BootstrapFlowView,
-	flow: LoadingFlow,
-	err: unknown,
-): boolean {
-	if (!(err instanceof CapHitError) || !ctx.capHitEl) return false;
-	flow.blockedBy = "cap-hit";
-	ctx.capHitEl.removeAttribute("hidden");
-	setGameSurfaceHidden(ctx.doc, true);
-	return true;
-}
-
-function blockFlowOnRecovery(
-	ctx: BootstrapFlowView,
-	flow: LoadingFlow,
-	recoveryEl: HTMLElement,
-): void {
-	flow.blockedBy = "recovery";
-	recoveryEl.removeAttribute("hidden");
-	setGameSurfaceHidden(ctx.doc, true);
-	setStageLoadState(ctx.doc, "unstable");
+	setHidden(doc, [RECOVERY_SELECTOR], true);
+	dropListenersByCloning(doc, REGENERATE_SELECTOR);
+	dropListenersByCloning(doc, ABANDON_SELECTOR);
 }
 
 function handleBootstrapFailure(
@@ -384,47 +300,49 @@ function handleBootstrapFailure(
 	flow: LoadingFlow,
 	err: unknown,
 ): void {
-	if (failedFlowAbandoned(flow)) return;
-	ctx.dev.showPendingBootstrap(ctx.root, flow.pending);
-	if (blockFlowOnCapHit(ctx, flow, err)) return;
-	showBootstrapRecovery(ctx, flow, err);
-}
-
-function showBootstrapRecovery(
-	ctx: BootstrapFlowView,
-	flow: LoadingFlow,
-	err: unknown,
-): void {
-	const { doc, root } = ctx;
-	const recoveryEl = doc.querySelector<HTMLElement>("#bootstrap-recovery");
-	const recoveryUiMissing = !recoveryEl || !paintRecoveryCopy(doc, err);
-	if (recoveryUiMissing) {
-		abandonBootstrap(root);
+	const { doc } = ctx;
+	stopLoadingTimers(flow.timers);
+	if (loadingFlowAbandoned(flow)) {
+		forgetLoadingFlow(flow);
 		return;
 	}
+	if (err instanceof CapHitError) {
+		flow.blockedBy = "cap-hit";
+	} else if (paintRecoveryCopy(doc, err)) {
+		flow.blockedBy = "recovery";
+		setStageLoadState(doc, "unstable");
+		setRegenerateDisabled(doc, false);
+	} else {
+		abandonBootstrap(ctx.root);
+		return;
+	}
+	showWhatBlocksFlow(doc, flow);
+}
 
-	blockFlowOnRecovery(ctx, flow, recoveryEl);
-	wireRegenerateButton(ctx, flow, recoveryEl);
-	wireAbandonLink(root);
+function recoveryCopy(err: unknown): { title: string; cause: string } {
+	if (err instanceof BootstrapTimeoutError) {
+		return {
+			title: "the room is taking too long",
+			cause: "the world generation timed out",
+		};
+	}
+	const upstreamMessage = upstreamMessageOf(err);
+	return {
+		title: "the room collapsed",
+		cause:
+			upstreamMessage === null
+				? "the world we tried to build was malformed"
+				: `the model answered with an error (${upstreamMessage})`,
+	};
 }
 
 function paintRecoveryCopy(doc: Document, err: unknown): boolean {
-	const titleEl = doc.querySelector<HTMLElement>("#bootstrap-recovery-title");
-	const bodyEl = doc.querySelector<HTMLElement>("#bootstrap-recovery-body");
+	const titleEl = doc.querySelector("#bootstrap-recovery-title");
+	const bodyEl = doc.querySelector("#bootstrap-recovery-body");
 	if (!titleEl || !bodyEl) return false;
-	const nextSteps =
-		"try regenerating with the same daemons, or abandon and reconnect.";
-	const upstreamMessage = upstreamMessageOf(err);
-	if (err instanceof BootstrapTimeoutError) {
-		titleEl.textContent = "the room is taking too long";
-		bodyEl.textContent = `the world generation timed out. ${nextSteps}`;
-	} else if (upstreamMessage !== null) {
-		titleEl.textContent = "the room collapsed";
-		bodyEl.textContent = `the model answered with an error (${upstreamMessage}). ${nextSteps}`;
-	} else {
-		titleEl.textContent = "the room collapsed";
-		bodyEl.textContent = `the world we tried to build was malformed. ${nextSteps}`;
-	}
+	const { title, cause } = recoveryCopy(err);
+	titleEl.textContent = title;
+	bodyEl.textContent = `${cause}. try regenerating with the same daemons, or abandon and reconnect.`;
 	return true;
 }
 
@@ -435,72 +353,40 @@ function abandonBootstrap(root: HTMLElement): void {
 	renderApp(root, { reason: "broken" });
 }
 
-function wireRegenerateButton(
-	ctx: BootstrapFlowView,
-	flow: LoadingFlow,
-	recoveryEl: HTMLElement,
-): void {
-	const staleRegenBtn = ctx.doc.querySelector<HTMLButtonElement>(
-		"#bootstrap-recovery-regen",
-	);
-	if (!staleRegenBtn) return;
-	staleRegenBtn.disabled = false;
-	const regenBtn = dropListenersByCloning(staleRegenBtn);
-	regenBtn.addEventListener("click", (e) => {
-		e.preventDefault();
-		void runRegenerate(ctx, flow, recoveryEl, regenBtn);
-	});
+function setRegenerateDisabled(doc: Document, disabled: boolean): void {
+	const regenBtn = doc.querySelector<HTMLButtonElement>(REGENERATE_SELECTOR);
+	if (regenBtn) regenBtn.disabled = disabled;
+}
+
+function wireRecoveryControls(ctx: BootstrapFlowView, flow: LoadingFlow): void {
+	const wire = (selector: string, onClick: () => void): void => {
+		dropListenersByCloning(ctx.doc, selector)?.addEventListener(
+			"click",
+			(e) => {
+				e.preventDefault();
+				onClick();
+			},
+		);
+	};
+	wire(REGENERATE_SELECTOR, () => void runRegenerate(ctx, flow));
+	wire(ABANDON_SELECTOR, () => abandonBootstrap(ctx.root));
 }
 
 async function runRegenerate(
 	ctx: BootstrapFlowView,
 	flow: LoadingFlow,
-	recoveryEl: HTMLElement,
-	regenBtn: HTMLButtonElement,
 ): Promise<void> {
 	const { doc } = ctx;
 	flow.blockedBy = null;
-	recoveryEl.setAttribute("hidden", "");
-	hidePersistenceWarning(ctx.persistenceWarningEl);
+	setHidden(doc, [RECOVERY_SELECTOR], true);
+	hidePersistenceWarning(doc);
 	setGameSurfaceHidden(doc, false);
 	showComposerAsLoading(ctx.promptInput);
-
-	regenBtn.disabled = true;
-
+	setRegenerateDisabled(doc, true);
 	flow.pending = restartContentPacks();
-
 	try {
 		await runBootstrapChain(ctx, flow);
-	} catch (regenErr: unknown) {
-		if (failedFlowAbandoned(flow)) return;
-		showRegenerateFailure(ctx, flow, recoveryEl, regenBtn, regenErr);
+	} catch (err) {
+		handleBootstrapFailure(ctx, flow, err);
 	}
-}
-
-function showRegenerateFailure(
-	ctx: BootstrapFlowView,
-	flow: LoadingFlow,
-	recoveryEl: HTMLElement,
-	regenBtn: HTMLButtonElement,
-	regenErr: unknown,
-): void {
-	if (blockFlowOnCapHit(ctx, flow, regenErr)) {
-		recoveryEl.setAttribute("hidden", "");
-		return;
-	}
-	paintRecoveryCopy(ctx.doc, regenErr);
-	blockFlowOnRecovery(ctx, flow, recoveryEl);
-	regenBtn.disabled = false;
-}
-
-function wireAbandonLink(root: HTMLElement): void {
-	const staleAbandonLink = root.ownerDocument.querySelector<HTMLAnchorElement>(
-		"#bootstrap-recovery-abandon",
-	);
-	if (!staleAbandonLink) return;
-	const abandonLink = dropListenersByCloning(staleAbandonLink);
-	abandonLink.addEventListener("click", (e) => {
-		e.preventDefault();
-		abandonBootstrap(root);
-	});
 }

@@ -27,20 +27,19 @@ export interface GameSave {
 }
 
 export function serializeGameSave(game: GameState): GameSave {
-	const ais: AiSaveEntry[] = Object.keys(game.personas).map((aiId) => {
-		// biome-ignore lint/style/noNonNullAssertion: key comes from Object.keys so always defined
-		const persona = game.personas[aiId]!;
+	const ais: AiSaveEntry[] = Object.entries(game.personas).map(
+		([aiId, persona]) => {
+			const conversationLog = game.conversationLogs[aiId] ?? [];
+			const phases: PhaseTranscript[] = [
+				{
+					phaseNumber: VESTIGIAL_SINGLE_PHASE_NUMBER,
+					conversationLog: conversationLog.map((e) => ({ ...e })),
+				},
+			];
 
-		const conversationLog = game.conversationLogs[aiId] ?? [];
-		const phases: PhaseTranscript[] = [
-			{
-				phaseNumber: VESTIGIAL_SINGLE_PHASE_NUMBER,
-				conversationLog: conversationLog.map((e) => ({ ...e })),
-			},
-		];
-
-		return { persona: { ...persona }, phases };
-	});
+			return { persona: { ...persona }, phases };
+		},
+	);
 
 	return {
 		version: GAME_SAVE_VERSION,

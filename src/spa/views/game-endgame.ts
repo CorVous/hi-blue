@@ -2,7 +2,8 @@ import { serializeGameSave } from "../../save-serializer.js";
 import { buildSameDaemonsSession } from "../game/bootstrap.js";
 import { continueLogsInNewRoom } from "../game/engine.js";
 import type { GameSession } from "../game/game-session.js";
-import type { AiId, GameState } from "../game/types";
+import type { GameState } from "../game/types";
+import { errorMessage } from "../llm-errors.js";
 import { readStoredByokKey } from "../openrouter-key.js";
 import {
 	type ActiveSessionToken,
@@ -18,11 +19,9 @@ import {
 import { renderApp } from "../render-app.js";
 import { dropListenersByCloning, setHidden } from "./dom.js";
 import { showPersistenceWarning } from "./game-chrome.js";
-import {
-	type MessageEntry,
-	PLAYER_ID,
-	transcriptMessageLine,
-} from "./transcript-lines.js";
+import { setCapHitHidden, setGameSurfaceHidden } from "./route-screens.js";
+import { newRoomFailedText, SPINNING_UP_NEW_ROOM } from "./status-text.js";
+import { PLAYER_ID, transcriptMessageLine } from "./transcript-lines.js";
 
 const OBJECTIVES_COMPLETE_SUBTITLE = "You have completed the objectives.";
 const BUDGET_EXHAUSTED_SUBTITLE = "You have hit your budget.";
@@ -106,7 +105,9 @@ export function showEndgame(
 	lastShownEndedSessionSave = endedSave;
 	paintEndgameSubtitle(doc, endedState.outcome);
 	paintFinalRoundLines(doc, endedState);
-	showEndgameScreen(doc);
+	setGameSurfaceHidden(doc, true);
+	setCapHitHidden(doc, true);
+	setHidden(doc, ["#endgame"], false);
 	resetEndgameControls(doc);
 	const controls = endgameControlsFor(endedState, endedSave);
 	wireEndgameChoices({
@@ -123,10 +124,14 @@ export function showEndgame(
 	wireDiagnosticsSubmit(doc, controls);
 }
 
+const NEW_DAEMONS_SELECTOR = "#endgame-new-daemons-btn";
+const SAME_DAEMONS_SELECTOR = "#endgame-same-daemons-btn";
+const CONTINUE_SELECTOR = "#endgame-continue-btn";
+
 const ENDGAME_CHOICE_SELECTORS = [
-	"#endgame-new-daemons-btn",
-	"#endgame-same-daemons-btn",
-	"#endgame-continue-btn",
+	NEW_DAEMONS_SELECTOR,
+	SAME_DAEMONS_SELECTOR,
+	CONTINUE_SELECTOR,
 ];
 
 const ENDGAME_BUTTON_SELECTORS = [
@@ -143,8 +148,8 @@ const ENDGAME_STATUS_SELECTORS = [
 
 function resetEndgameControls(doc: Document): void {
 	for (const selector of ENDGAME_BUTTON_SELECTORS) {
-		const button = doc.querySelector<HTMLButtonElement>(selector);
-		if (button) dropListenersByCloning(button).disabled = false;
+		const button = dropListenersByCloning<HTMLButtonElement>(doc, selector);
+		if (button) button.disabled = false;
 	}
 	for (const selector of ENDGAME_STATUS_SELECTORS) {
 		const statusEl = doc.querySelector<HTMLElement>(selector);
@@ -172,42 +177,26 @@ function paintEndgameSubtitle(
 	subtitleEl.dataset.outcome = outcome === "lose" ? "budget-exhausted" : "win";
 }
 
-function finalRoundDaemonLines(
-	state: GameState,
-): Array<{ aiId: AiId; entry: MessageEntry }> {
-	const finalRound = state.round - 1;
-	const lines: Array<{ aiId: AiId; entry: MessageEntry }> = [];
-	for (const aiId of Object.keys(state.personas)) {
-		for (const entry of state.conversationLogs[aiId] ?? []) {
-			const isDaemonLineToPlayer =
-				entry.kind === "message" &&
-				entry.from === aiId &&
-				entry.to === PLAYER_ID;
-			if (isDaemonLineToPlayer && entry.round === finalRound) {
-				lines.push({ aiId, entry });
-			}
-		}
-	}
-	return lines;
-}
-
-function paintFinalRoundLines(doc: Document, state: GameState): void {
+function paintFinalRoundLines(
+	doc: Document,
+	{ round, personas, conversationLogs }: GameState,
+): void {
 	const sectionEl = doc.querySelector<HTMLElement>("#endgame-final-round");
 	const linesEl = doc.querySelector<HTMLElement>("#endgame-final-lines");
 	if (!sectionEl || !linesEl) return;
-	linesEl.textContent = "";
-	const lines = finalRoundDaemonLines(state);
-	for (const { aiId, entry } of lines) {
-		linesEl.appendChild(
-			transcriptMessageLine(doc, entry, aiId, state.personas),
-		);
-	}
-	sectionEl.hidden = lines.length === 0;
-}
-
-function showEndgameScreen(doc: Document): void {
-	setHidden(doc, ["#panels", "#composer", "#cap-hit"], true);
-	setHidden(doc, ["#endgame"], false);
+	const finalRound = round - 1;
+	const lineEls = Object.keys(personas).flatMap((aiId) =>
+		(conversationLogs[aiId] ?? []).flatMap((entry) =>
+			entry.kind === "message" &&
+			entry.from === aiId &&
+			entry.to === PLAYER_ID &&
+			entry.round === finalRound
+				? [transcriptMessageLine(doc, entry, aiId, personas)]
+				: [],
+		),
+	);
+	linesEl.replaceChildren(...lineEls);
+	sectionEl.hidden = lineEls.length === 0;
 }
 
 interface EndedGame {
@@ -218,72 +207,48 @@ interface EndedGame {
 	releaseEndedGame(): void;
 }
 
-interface EndgameChoice extends EndedGame {
-	setStatus(text: string): void;
-	enableChoices(): void;
+type RunChoice = (choice: EndedGame) => Promise<void>;
+
+function setChoicesDisabled(doc: Document, disabled: boolean): void {
+	for (const selector of ENDGAME_CHOICE_SELECTORS) {
+		const btn = doc.querySelector<HTMLButtonElement>(selector);
+		if (btn) btn.disabled = disabled;
+	}
+}
+
+function paintChoiceStatus(doc: Document, text: string): void {
+	const statusEl = doc.querySelector("#endgame-choice-status");
+	if (statusEl) statusEl.textContent = text;
+}
+
+function setChoiceStatus(choice: EndedGame, text: string): void {
+	if (choiceInFlight) choiceInFlight.status = text;
+	paintChoiceStatus(choice.root.ownerDocument, text);
 }
 
 function wireEndgameChoices(endedGame: EndedGame): void {
 	const doc = endedGame.root.ownerDocument;
-	const newDaemonsBtn = doc.querySelector<HTMLButtonElement>(
-		"#endgame-new-daemons-btn",
-	);
-	const sameDaemonsBtn = doc.querySelector<HTMLButtonElement>(
-		"#endgame-same-daemons-btn",
-	);
-	const continueBtn = doc.querySelector<HTMLButtonElement>(
-		"#endgame-continue-btn",
-	);
-
+	const continueBtn = doc.querySelector<HTMLButtonElement>(CONTINUE_SELECTOR);
 	const hasOpenRouterKey = readStoredByokKey() !== null;
 	if (continueBtn) continueBtn.hidden = !hasOpenRouterKey;
 
-	const setChoicesDisabled = (disabled: boolean): void => {
-		for (const selector of ENDGAME_CHOICE_SELECTORS) {
-			const btn = doc.querySelector<HTMLButtonElement>(selector);
-			if (btn) btn.disabled = disabled;
-		}
-	};
-	const paintStatus = (text: string): void => {
-		const statusEl = doc.querySelector<HTMLElement>("#endgame-choice-status");
-		if (statusEl) statusEl.textContent = text;
-	};
-	const choice: EndgameChoice = {
-		...endedGame,
-		setStatus: (text) => {
-			if (choiceInFlight) choiceInFlight.status = text;
-			paintStatus(text);
-		},
-		enableChoices: () => {
-			choiceInFlight = null;
-			setChoicesDisabled(false);
-		},
-	};
-
-	const inFlight = choiceInFlight;
-	if (inFlight && inFlight.endedSessionId === endedGame.endedSession.id) {
-		setChoicesDisabled(true);
-		paintStatus(inFlight.status);
+	if (choiceInFlight?.endedSessionId === endedGame.endedSession.id) {
+		setChoicesDisabled(doc, true);
+		paintChoiceStatus(doc, choiceInFlight.status);
 	}
 
-	const wireChoice = (
-		btn: HTMLButtonElement | null,
-		run: (choice: EndgameChoice) => Promise<void>,
-	): void => {
-		btn?.addEventListener("click", () => {
-			setChoicesDisabled(true);
-			void runChoice(choice, run);
+	const wireChoice = (selector: string, run: RunChoice): void => {
+		doc.querySelector(selector)?.addEventListener("click", () => {
+			setChoicesDisabled(doc, true);
+			void runChoice(endedGame, run);
 		});
 	};
-	wireChoice(newDaemonsBtn, startWithNewDaemons);
-	wireChoice(sameDaemonsBtn, restartWithSameDaemons);
-	wireChoice(continueBtn, continueInNewRoom);
+	wireChoice(NEW_DAEMONS_SELECTOR, startWithNewDaemons);
+	wireChoice(SAME_DAEMONS_SELECTOR, restartWithSameDaemons);
+	wireChoice(CONTINUE_SELECTOR, continueInNewRoom);
 }
 
-async function runChoice(
-	choice: EndgameChoice,
-	run: (choice: EndgameChoice) => Promise<void>,
-): Promise<void> {
+async function runChoice(choice: EndedGame, run: RunChoice): Promise<void> {
 	const record: ChoiceInFlight = {
 		endedSessionId: choice.endedSession.id,
 		status: "",
@@ -296,65 +261,65 @@ async function runChoice(
 	}
 }
 
-function playerLeftEndedSession(choice: EndgameChoice): boolean {
+function playerLeftEndedSession(choice: EndedGame): boolean {
 	return !choice.endedSession.stillActive();
 }
 
-function failEndgameChoice(choice: EndgameChoice, message: string): void {
-	choice.setStatus(message);
-	choice.enableChoices();
+function failEndgameChoice(choice: EndedGame, message: string): void {
+	choiceInFlight = null;
+	paintChoiceStatus(choice.root.ownerDocument, message);
+	setChoicesDisabled(choice.root.ownerDocument, false);
 }
+
+const STORAGE_FULL = "browser storage is full";
 
 function failureDetail(err: unknown): string {
-	if (err instanceof DOMException && err.name === "QuotaExceededError") {
-		return "browser storage is full";
-	}
-	return err instanceof Error ? err.message : String(err);
+	const isStorageFull =
+		err instanceof DOMException && err.name === "QuotaExceededError";
+	return isStorageFull ? STORAGE_FULL : errorMessage(err);
 }
 
-function saveFailureDetail(reason: string): string {
-	return reason === "quota" ? "browser storage is full" : reason;
+function failNewRoomSave(choice: EndedGame, reason: string): void {
+	const detail = reason === "quota" ? STORAGE_FULL : reason;
+	failEndgameChoice(choice, `could not save the new room: ${detail}`);
 }
 
-function endedSessionChangedElsewhere(choice: EndgameChoice): boolean {
+function endedSessionChangedElsewhere(choice: EndedGame): boolean {
 	const sessionId = choice.endedSession.id;
 	if (sessionId === null) return false;
 	return sessionChangedSince(sessionId, choice.endedLastSavedAt);
 }
 
-function endgameStillShows(choice: EndgameChoice): boolean {
+function endgameStillShows(choice: EndedGame): boolean {
 	return (
 		endedSessionSaveOnScreen(choice.root)?.sessionId === choice.endedSession.id
 	);
 }
 
-function showStaleChoiceWarning(root: HTMLElement): void {
-	showPersistenceWarning(
-		root.ownerDocument.querySelector<HTMLElement>("#persistence-warning"),
-		"stale-endgame-choice",
-	);
+function showStaleChoiceWarning(choice: EndedGame): void {
+	showPersistenceWarning(choice.root.ownerDocument, "stale-endgame-choice");
 }
 
-function refuseChangedEndedSession(choice: EndgameChoice): void {
+function refuseChangedEndedSession(choice: EndedGame): void {
 	if (!endgameStillShows(choice)) {
 		if (playerLeftEndedSession(choice)) return;
 		if (choice.root.dataset.view !== "game") choice.releaseEndedGame();
-		showStaleChoiceWarning(choice.root);
+		showStaleChoiceWarning(choice);
 		return;
 	}
 	choiceInFlight = null;
 	choice.releaseEndedGame();
 	renderApp(choice.root);
-	showStaleChoiceWarning(choice.root);
+	showStaleChoiceWarning(choice);
 }
 
-function refusedAsChangedElsewhere(choice: EndgameChoice): boolean {
+function refusedAsChangedElsewhere(choice: EndedGame): boolean {
 	if (!endedSessionChangedElsewhere(choice)) return false;
 	refuseChangedEndedSession(choice);
 	return true;
 }
 
-function removeEndedSession(choice: EndgameChoice): void {
+function removeEndedSession(choice: EndedGame): void {
 	if (choice.endedSession.id) rmSession(choice.endedSession.id);
 }
 
@@ -363,18 +328,14 @@ interface ArchivePlan {
 	note: string;
 }
 
-function withNote(plan: ArchivePlan, status: string): string {
-	return plan.note ? `${plan.note}. ${status}` : status;
-}
-
-function failArchive(choice: EndgameChoice, err: unknown): void {
+function failArchive(choice: EndedGame, err: unknown): void {
 	failEndgameChoice(
 		choice,
 		`could not archive this game: ${failureDetail(err)}`,
 	);
 }
 
-function planArchive(choice: EndgameChoice): ArchivePlan | null {
+function planArchive(choice: EndedGame): ArchivePlan | null {
 	const sessionId = choice.endedSession.id;
 	if (!sessionId) return { archive: false, note: "" };
 	try {
@@ -388,11 +349,11 @@ function planArchive(choice: EndgameChoice): ArchivePlan | null {
 }
 
 async function archiveAsPlanned(
-	choice: EndgameChoice,
+	choice: EndedGame,
 	plan: ArchivePlan,
 ): Promise<boolean> {
 	if (!plan.archive || !choice.endedSession.id) return true;
-	choice.setStatus("archiving…");
+	setChoiceStatus(choice, "archiving…");
 	try {
 		await archiveSession(choice.endedSession.id);
 		return true;
@@ -402,13 +363,13 @@ async function archiveAsPlanned(
 	}
 }
 
-async function startWithNewDaemons(choice: EndgameChoice): Promise<void> {
+async function startWithNewDaemons(choice: EndedGame): Promise<void> {
 	if (refusedAsChangedElsewhere(choice)) return;
 	const plan = planArchive(choice);
 	if (!plan) return;
 	if (!(await archiveAsPlanned(choice, plan))) return;
 	if (refusedAsChangedElsewhere(choice)) return;
-	if (plan.note) choice.setStatus(plan.note);
+	if (plan.note) setChoiceStatus(choice, plan.note);
 	const playerMovedOn = playerLeftEndedSession(choice);
 	removeEndedSession(choice);
 	if (playerMovedOn) return;
@@ -417,26 +378,26 @@ async function startWithNewDaemons(choice: EndgameChoice): Promise<void> {
 }
 
 async function buildNewRoom(
-	choice: EndgameChoice,
-	plan: ArchivePlan = { archive: false, note: "" },
+	choice: EndedGame,
+	note = "",
 ): Promise<GameSession | null> {
-	choice.setStatus(withNote(plan, "spinning up a new room…"));
+	setChoiceStatus(
+		choice,
+		note ? `${note}. ${SPINNING_UP_NEW_ROOM}` : SPINNING_UP_NEW_ROOM,
+	);
 	try {
 		return await buildSameDaemonsSession(choice.endedState.personas);
 	} catch (err) {
-		failEndgameChoice(
-			choice,
-			`could not spin up a new room: ${failureDetail(err)}`,
-		);
+		failEndgameChoice(choice, newRoomFailedText(failureDetail(err)));
 		return null;
 	}
 }
 
-async function restartWithSameDaemons(choice: EndgameChoice): Promise<void> {
+async function restartWithSameDaemons(choice: EndedGame): Promise<void> {
 	if (refusedAsChangedElsewhere(choice)) return;
 	const plan = planArchive(choice);
 	if (!plan) return;
-	const newRoom = await buildNewRoom(choice, plan);
+	const newRoom = await buildNewRoom(choice, plan.note);
 	if (!newRoom || playerLeftEndedSession(choice)) return;
 	if (refusedAsChangedElsewhere(choice)) return;
 
@@ -450,10 +411,7 @@ async function restartWithSameDaemons(choice: EndgameChoice): Promise<void> {
 	});
 	if (!saveResult.ok) {
 		rmSession(newSessionId);
-		failEndgameChoice(
-			choice,
-			`could not save the new room: ${saveFailureDetail(saveResult.reason)}`,
-		);
+		failNewRoomSave(choice, saveResult.reason);
 		return;
 	}
 	removeEndedSession(choice);
@@ -462,7 +420,7 @@ async function restartWithSameDaemons(choice: EndgameChoice): Promise<void> {
 	renderApp(choice.root);
 }
 
-async function continueInNewRoom(choice: EndgameChoice): Promise<void> {
+async function continueInNewRoom(choice: EndedGame): Promise<void> {
 	if (refusedAsChangedElsewhere(choice)) return;
 	const newRoom = await buildNewRoom(choice);
 	if (!newRoom || playerLeftEndedSession(choice)) return;
@@ -472,7 +430,7 @@ async function continueInNewRoom(choice: EndgameChoice): Promise<void> {
 		{
 			sessionId: choice.endedSession.id,
 			advanceEpoch: true,
-			...savedAtExpectation(choice.endedLastSavedAt),
+			expectedLastSavedAt: choice.endedLastSavedAt,
 		},
 	);
 	if (!saveResult.ok && saveResult.reason === "stale") {
@@ -480,20 +438,11 @@ async function continueInNewRoom(choice: EndgameChoice): Promise<void> {
 		return;
 	}
 	if (!saveResult.ok) {
-		failEndgameChoice(
-			choice,
-			`could not save the new room: ${saveFailureDetail(saveResult.reason)}`,
-		);
+		failNewRoomSave(choice, saveResult.reason);
 		return;
 	}
 	choice.releaseEndedGame();
 	renderApp(choice.root);
-}
-
-function savedAtExpectation(lastSavedAt: string | null): {
-	expectedLastSavedAt?: string;
-} {
-	return lastSavedAt === null ? {} : { expectedLastSavedAt: lastSavedAt };
 }
 
 const DOWNLOADED_STATUS = "Saved.";
@@ -530,7 +479,7 @@ function downloadSavePayload(doc: Document, payload: string): void {
 	a.download = "hi-blue-save.json";
 	doc.body.appendChild(a);
 	a.click();
-	doc.body.removeChild(a);
+	a.remove();
 	URL.revokeObjectURL(url);
 }
 
@@ -571,8 +520,6 @@ function wireDiagnosticsSubmit(
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ downloaded, summary }),
 			mode: "no-cors",
-		})
-			.then(markSubmitted)
-			.catch(markSubmitted);
+		}).then(markSubmitted, markSubmitted);
 	});
 }

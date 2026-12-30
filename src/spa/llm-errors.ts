@@ -1,5 +1,9 @@
 export type CapHitReason = "per-ip-daily" | "global-daily";
 
+export function errorMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
+
 export class CapHitError extends Error {
 	readonly status = 429 as const;
 	readonly reason: CapHitReason;

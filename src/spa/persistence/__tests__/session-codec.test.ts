@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { withSealedSchemaVersion } from "../../__tests__/fixtures/session-files";
 import type {
 	ActiveComplication,
 	AiId,
@@ -53,13 +54,14 @@ function unsealEngine(files: SerializedSessionFiles) {
 	return JSON.parse(deobfuscate(files.engine));
 }
 
-function withSealedSchemaVersion(
+function withSchemaVersion(
 	files: SerializedSessionFiles,
 	schemaVersion: unknown,
 ): SerializedSessionFiles {
-	const sealed = unsealEngine(files);
-	sealed.schemaVersion = schemaVersion;
-	return { ...files, engine: obfuscate(JSON.stringify(sealed)) };
+	return {
+		...files,
+		engine: withSealedSchemaVersion(files.engine ?? "", schemaVersion),
+	};
 }
 
 describe("serializeSession / deserializeSession", () => {
@@ -512,7 +514,7 @@ describe("serializeSession / deserializeSession", () => {
 		],
 		[
 			"non-numeric schemaVersion (NaN guard)",
-			(files) => withSealedSchemaVersion(files, "not-a-number"),
+			(files) => withSchemaVersion(files, "not-a-number"),
 		],
 	])("broken: %s", (_label, corrupt) => {
 		expect(deserializeSession(corrupt(serializeFresh())).kind).toBe("broken");
@@ -533,9 +535,7 @@ describe("serializeSession / deserializeSession", () => {
 	});
 
 	it("version-mismatch: stale schemaVersion in sealed engine", () => {
-		const result = deserializeSession(
-			withSealedSchemaVersion(serializeFresh(), 5),
-		);
+		const result = deserializeSession(withSchemaVersion(serializeFresh(), 5));
 		expect(result.kind).toBe("version-mismatch");
 		if (result.kind === "version-mismatch") {
 			expect(result.schemaVersion).toBe(5);
@@ -543,7 +543,7 @@ describe("serializeSession / deserializeSession", () => {
 	});
 
 	it("a v11 save is current at the pre-boundary and a version-mismatch at the live v12 boundary", () => {
-		const v11 = withSealedSchemaVersion(serializeFresh(), 11);
+		const v11 = withSchemaVersion(serializeFresh(), 11);
 
 		expect(deserializeSession(v11, PRE_BOUNDARY).kind).toBe("ok");
 

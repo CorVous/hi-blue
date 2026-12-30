@@ -1,4 +1,6 @@
 import { paintBanner, paintTopInfo } from "../bbs-chrome.js";
+import { buildSameDaemonsSession } from "../game/bootstrap.js";
+import { errorMessage } from "../llm-errors.js";
 import { readStoredByokKey } from "../openrouter-key.js";
 import { lookupArchiveVersion } from "../persistence/archive-map.js";
 import {
@@ -11,33 +13,28 @@ import {
 	listSessions,
 	loadActiveSession,
 	loadArchivedSession,
-	mintSessionId,
+	mintAndActivateNewSession,
 	rmArchivedSession,
 	rmSession,
+	type SessionInfo,
 	seedFromArchive,
 	setActiveSessionId,
 } from "../persistence/session-storage.js";
 import { type RenderOpts, renderApp, setPickerOpen } from "../render-app.js";
 import {
 	buildArchivedBuildLink,
+	type ReasonMessages,
 	renderReasonBanner,
 	VERSION_MISMATCH_MESSAGE,
 } from "./archived-build-link.js";
-import { dropListenersByCloning, setHidden } from "./dom.js";
+import { buildSpan, dropListenersByCloning } from "./dom.js";
+import { setCapHitHidden, showRouteScreen } from "./route-screens.js";
+import { newRoomFailedText, SPINNING_UP_NEW_ROOM } from "./status-text.js";
 
-const SESSIONS_BANNER_MESSAGES: Record<string, string> = {
+const SESSIONS_BANNER_MESSAGES: ReasonMessages = {
 	broken: "The active Session was unreadable and could not be loaded.",
 	"version-mismatch": VERSION_MISMATCH_MESSAGE,
 };
-
-function showOnly(doc: Document, visibleId: string): void {
-	setHidden(
-		doc,
-		["#start-screen", "#panels", "#composer", "#endgame", "#cap-hit"],
-		true,
-	);
-	setHidden(doc, [visibleId], false);
-}
 
 function buildTreeLines(doc: Document, labels: string[]): HTMLElement {
 	const pre = doc.createElement("pre");
@@ -51,14 +48,10 @@ function buildTreeLines(doc: Document, labels: string[]): HTMLElement {
 const FILE_NAME_COLUMN_WIDTH = 22;
 
 function fileLabel(name: string, size: number): string {
-	const sizeStr = `${size}B`;
-	const padded = name.padEnd(FILE_NAME_COLUMN_WIDTH, " ");
-	return `${padded}${sizeStr}`;
+	return `${name.padEnd(FILE_NAME_COLUMN_WIDTH)}${size}B`;
 }
 
-function daemonFileLabels(
-	daemonFiles: Array<{ name: string; size: number }>,
-): string[] {
+function daemonFileLabels(daemonFiles: SessionInfo["daemonFiles"]): string[] {
 	return daemonFiles.map((f) => fileLabel(`*${f.name}`, f.size));
 }
 
@@ -67,21 +60,6 @@ function buildButton(doc: Document, text: string): HTMLButtonElement {
 	btn.type = "button";
 	btn.textContent = text;
 	return btn;
-}
-
-function buildSpan(
-	doc: Document,
-	className: string,
-	text: string,
-): HTMLElement {
-	const span = doc.createElement("span");
-	span.className = className;
-	span.textContent = text;
-	return span;
-}
-
-function showGlobalChrome(doc: Document): void {
-	setHidden(doc, ["#stage > header", "#topinfo", "#banner"], false);
 }
 
 type ActiveRow = { id: string; info: ReturnType<typeof getSessionInfo> };
@@ -120,24 +98,19 @@ function appendSection(
 export function renderSessions(root: HTMLElement, opts?: RenderOpts): void {
 	const doc = root.ownerDocument;
 
-	showOnly(doc, "#sessions-screen");
-	showGlobalChrome(doc);
+	showRouteScreen(doc, "sessions");
+	setCapHitHidden(doc, true);
 
 	paintBanner(doc);
 	const loadResult = loadActiveSession();
 	if (loadResult.kind === "ok") {
-		paintTopInfo(doc, {
-			sessionId: loadResult.sessionId,
-			epoch: loadResult.epoch,
-			turn: loadResult.state.round,
-		});
+		const { sessionId, epoch, state } = loadResult;
+		paintTopInfo(doc, { sessionId, epoch, turn: state.round }, "stable");
 	}
 
 	renderReasonBanner(
-		doc,
 		doc.querySelector<HTMLElement>("#sessions-banner"),
-		opts?.reason ?? null,
-		opts?.schemaVersion,
+		opts,
 		SESSIONS_BANNER_MESSAGES,
 	);
 
@@ -189,16 +162,14 @@ export function renderSessions(root: HTMLElement, opts?: RenderOpts): void {
 		paintArchiveContinue(doc, archiveId);
 	}
 
-	const newBtn = doc.querySelector<HTMLButtonElement>("#sessions-new");
-	if (newBtn) {
-		const newBtnWithoutListeners = dropListenersByCloning(newBtn);
-		newBtnWithoutListeners.addEventListener("click", () => {
-			const newId = mintSessionId();
-			setActiveSessionId(newId);
+	dropListenersByCloning(doc, "#sessions-new")?.addEventListener(
+		"click",
+		() => {
+			mintAndActivateNewSession();
 			setPickerOpen(false);
 			renderApp(root);
-		});
-	}
+		},
+	);
 }
 
 type DirTag = { className: string; text: string };
@@ -216,14 +187,10 @@ interface SessionRowVariant {
 	reRender: () => void;
 }
 
-type RowInfo =
-	| ReturnType<typeof getSessionInfo>
-	| ReturnType<typeof getArchivedSessionInfo>;
-
 function buildSessionRow(
 	doc: Document,
 	id: string,
-	info: RowInfo,
+	info: SessionInfo,
 	variant: SessionRowVariant,
 ): HTMLElement {
 	const rowEl = doc.createElement("div");
@@ -309,9 +276,7 @@ function appendActiveOps(
 
 	const loadBtn = buildButton(doc, "[ load ]");
 	loadBtn.addEventListener("click", () => {
-		if (!isActive) {
-			setActiveSessionId(id);
-		}
+		if (!isActive) setActiveSessionId(id);
 		setPickerOpen(false);
 		renderApp(root);
 	});
@@ -335,12 +300,6 @@ interface ArchiveContinue {
 const archiveContinues = new Map<string, ArchiveContinue>();
 
 let rerenderShownSessions: (() => void) | null = null;
-
-const SPINNING_UP_STATUS = "spinning up a new room…";
-
-function failureMessage(err: unknown): string {
-	return err instanceof Error ? err.message : String(err);
-}
 
 function findArchivedContinueControls(
 	doc: Document,
@@ -368,12 +327,12 @@ function paintArchiveContinue(doc: Document, archiveId: string): void {
 	controls.statusEl.hidden = !record?.status;
 }
 
-function settleArchiveContinue(
+function setArchiveContinue(
 	doc: Document,
 	archiveId: string,
-	status: string,
+	record: ArchiveContinue,
 ): void {
-	archiveContinues.set(archiveId, { inFlight: false, status });
+	archiveContinues.set(archiveId, record);
 	paintArchiveContinue(doc, archiveId);
 }
 
@@ -383,43 +342,35 @@ async function continueArchiveInNewRoom(
 ): Promise<void> {
 	const doc = root.ownerDocument;
 	if (archiveContinues.get(archiveId)?.inFlight) return;
+	const settle = (status: string): void =>
+		setArchiveContinue(doc, archiveId, { inFlight: false, status });
 	const startedFrom = captureActiveSession();
-	archiveContinues.set(archiveId, {
+	setArchiveContinue(doc, archiveId, {
 		inFlight: true,
-		status: SPINNING_UP_STATUS,
+		status: SPINNING_UP_NEW_ROOM,
 	});
-	paintArchiveContinue(doc, archiveId);
 
 	const archiveResult = loadArchivedSession(archiveId);
 	if (archiveResult.kind !== "ok") {
-		settleArchiveContinue(
-			doc,
-			archiveId,
-			"could not continue: this archive could not be loaded",
-		);
+		settle("could not continue: this archive could not be loaded");
 		return;
 	}
 
 	let newId: string;
 	try {
-		const { buildSameDaemonsSession } = await import("../game/bootstrap.js");
 		const newSession = await buildSameDaemonsSession(
 			archiveResult.state.personas,
 		);
 		newId = seedFromArchive(archiveId, newSession.getState());
 	} catch (err) {
-		settleArchiveContinue(
-			doc,
-			archiveId,
-			`could not spin up a new room: ${failureMessage(err)}`,
-		);
+		settle(newRoomFailedText(errorMessage(err)));
 		return;
 	}
 
 	const sessionsStillShown = root.dataset.view === "sessions";
 	const playerMovedOn = !startedFrom.stillActive() || !sessionsStillShown;
 	if (playerMovedOn) {
-		settleArchiveContinue(doc, archiveId, `new room ready as ${newId}`);
+		settle(`new room ready as ${newId}`);
 		if (sessionsStillShown) rerenderShownSessions?.();
 		return;
 	}

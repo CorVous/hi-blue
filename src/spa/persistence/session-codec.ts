@@ -1,16 +1,18 @@
-import type {
-	ActiveComplication,
-	AiBudget,
-	AiId,
-	AiPersona,
-	ContentPack,
-	ConversationEntry,
-	GameState,
-	Objective,
-	PersonaSpatialState,
-	WorldState,
+import {
+	type ActiveComplication,
+	type AiBudget,
+	type AiId,
+	type AiPersona,
+	type ContentPack,
+	type ConversationEntry,
+	emptyContentPack,
+	type GameState,
+	type Objective,
+	type PersonaSpatialState,
+	type WorldState,
 } from "../game/types.js";
 import { outcomeOfCompletedGame } from "../game/win-condition.js";
+import { asRecord } from "../json-narrowing.js";
 import { deobfuscate, obfuscate } from "./sealed-blob-codec.js";
 import {
 	checkVersionCompatibility,
@@ -112,26 +114,24 @@ export function serializeSession(
 
 	const sealedPayload: SealedEngine = {
 		schemaVersion: SESSION_SCHEMA_VERSION,
-		world: structuredClone(state.world),
-		budgets: { ...state.budgets },
-		lockedOut: Array.from(state.exhausted) as AiId[],
-		personaSpatial: structuredClone(state.personaSpatial),
-		contentPacksA: structuredClone(state.contentPacksA),
-		contentPacksB: structuredClone(state.contentPacksB),
+		world: state.world,
+		budgets: state.budgets,
+		lockedOut: Array.from(state.exhausted),
+		personaSpatial: state.personaSpatial,
+		contentPacksA: state.contentPacksA,
+		contentPacksB: state.contentPacksB,
 		activePackId: state.activePackId,
 		weather: state.weather,
-		objectives: structuredClone(state.objectives),
+		objectives: state.objectives,
 		complicationSchedule: state.complicationSchedule,
-		activeComplications: structuredClone(state.activeComplications),
+		activeComplications: state.activeComplications,
 		isComplete: state.isComplete,
 	};
-
-	const engine = obfuscate(JSON.stringify(sealedPayload, null, 2));
 
 	return {
 		meta: JSON.stringify(meta, null, 2),
 		daemons,
-		engine,
+		engine: obfuscate(JSON.stringify(sealedPayload, null, 2)),
 	};
 }
 
@@ -144,141 +144,96 @@ function schemaAsArchivedBuildReadsIt(storedSchema: number): number {
 		: storedSchema;
 }
 
-function isDaemonFileShape(parsed: unknown): parsed is DaemonFile {
-	if (!parsed || typeof parsed !== "object") return false;
-	const persona: unknown = (parsed as { persona?: unknown }).persona;
-	return !!persona && typeof persona === "object" && !Array.isArray(persona);
+function parseDaemonFile(daemonJson: string): DaemonFile | null {
+	const daemonFile = asRecord(JSON.parse(daemonJson));
+	const persona = asRecord(daemonFile?.persona);
+	if (persona === null || Array.isArray(persona)) return null;
+	return daemonFile as unknown as DaemonFile;
 }
 
 export function deserializeSession(
 	files: SerializedSessionFiles,
 	boundary: VersionBoundary = liveVersionBoundary(),
 ): DeserializeResult {
+	try {
+		return restoreSession(files, boundary);
+	} catch {
+		return { kind: "broken" };
+	}
+}
+
+function restoreSession(
+	files: SerializedSessionFiles,
+	boundary: VersionBoundary,
+): DeserializeResult {
 	if (files.engine === null) return { kind: "broken" };
+	const sealed = asRecord(
+		JSON.parse(deobfuscate(files.engine)),
+	) as StoredSealedEngine | null;
+	if (typeof sealed?.schemaVersion !== "number") return { kind: "broken" };
+	if (!Number.isFinite(sealed.schemaVersion)) return { kind: "broken" };
 
-	let sealedJson: string;
-	try {
-		sealedJson = deobfuscate(files.engine);
-	} catch {
-		return { kind: "broken" };
-	}
-
-	let sealed: StoredSealedEngine;
-	try {
-		const parsed = JSON.parse(sealedJson);
-		if (!parsed || typeof parsed !== "object") return { kind: "broken" };
-		sealed = parsed as StoredSealedEngine;
-	} catch {
-		return { kind: "broken" };
-	}
-
-	const rawVersion: unknown = sealed.schemaVersion;
-	if (typeof rawVersion !== "number" || !Number.isFinite(rawVersion)) {
-		return { kind: "broken" };
-	}
-	const version = schemaAsArchivedBuildReadsIt(rawVersion);
+	const version = schemaAsArchivedBuildReadsIt(sealed.schemaVersion);
 	const verdict = checkVersionCompatibility("session", version, boundary);
 	if (verdict.kind === "mismatch") {
 		return { kind: "version-mismatch", schemaVersion: version };
 	}
 
-	let meta: MetaFile;
-	try {
-		const parsedMeta = JSON.parse(files.meta);
-		if (!parsedMeta || typeof parsedMeta !== "object")
-			return { kind: "broken" };
-		meta = parsedMeta as MetaFile;
-	} catch {
-		return { kind: "broken" };
-	}
+	const meta = asRecord(JSON.parse(files.meta)) as MetaFile | null;
+	if (meta === null) return { kind: "broken" };
 
 	const daemonFiles: Record<AiId, DaemonFile> = {};
+	const conversationLogs: Record<AiId, ConversationEntry[]> = {};
 	for (const [aiId, daemonJson] of Object.entries(files.daemons)) {
-		try {
-			const parsed = JSON.parse(daemonJson);
-			if (!isDaemonFileShape(parsed)) return { kind: "broken" };
-			daemonFiles[aiId] = parsed;
-		} catch {
-			return { kind: "broken" };
-		}
+		const daemonFile = parseDaemonFile(daemonJson);
+		if (daemonFile === null) return { kind: "broken" };
+		daemonFiles[aiId] = daemonFile;
+		conversationLogs[aiId] = [...(daemonFile.conversationLog ?? [])];
 	}
 
-	const personaOrder: string[] =
-		Array.isArray(meta.personaOrder) && meta.personaOrder.length > 0
-			? meta.personaOrder
-			: Object.keys(daemonFiles);
+	const storedOrder = Array.isArray(meta.personaOrder) ? meta.personaOrder : [];
 	const personas: Record<AiId, AiPersona> = {};
-	for (const aiId of new Set([...personaOrder, ...Object.keys(daemonFiles)])) {
+	for (const aiId of new Set([...storedOrder, ...Object.keys(daemonFiles)])) {
 		const daemonFile = daemonFiles[aiId];
 		if (daemonFile) personas[aiId] = daemonFile.persona;
 	}
 
-	try {
-		const conversationLogs: Record<AiId, ConversationEntry[]> = {};
-		for (const [aiId, daemonFile] of Object.entries(daemonFiles)) {
-			conversationLogs[aiId] = [...(daemonFile.conversationLog ?? [])];
-		}
+	const contentPacksA = sealed.contentPacksA ?? [];
+	const contentPacksB = sealed.contentPacksB ?? [];
+	const activePacks =
+		sealed.activePackId === "B" ? contentPacksB : contentPacksA;
+	const contentPack = activePacks[0] ?? emptyContentPack();
 
-		const contentPacksA = sealed.contentPacksA ?? [];
-		const contentPacksB = sealed.contentPacksB ?? [];
-		const contentPack = (sealed.activePackId === "B"
-			? contentPacksB[0]
-			: contentPacksA[0]) ?? {
-			setting: "",
-			weather: "",
-			timeOfDay: "",
-			entities: [],
-			wallName: "",
-			aiStarts: {},
-		};
-		const setting = contentPack.setting;
-		const weather = sealed.weather;
-		const timeOfDay = contentPack.timeOfDay ?? "";
-		const world = structuredClone(sealed.world);
-		const budgets = { ...sealed.budgets };
-		const exhausted = new Set<AiId>(sealed.lockedOut);
-		const personaSpatial = structuredClone(sealed.personaSpatial);
-
-		const complicationSchedule = sealed.complicationSchedule ?? {
+	const state: GameState = {
+		isComplete: sealed.isComplete,
+		personas,
+		contentPack,
+		setting: contentPack.setting,
+		weather: sealed.weather,
+		timeOfDay: contentPack.timeOfDay ?? "",
+		round: meta.round,
+		world: sealed.world,
+		budgets: { ...sealed.budgets },
+		conversationLogs,
+		exhausted: new Set(sealed.lockedOut),
+		personaSpatial: sealed.personaSpatial,
+		complicationSchedule: sealed.complicationSchedule ?? {
 			countdown: 0,
 			settingShiftFired: false,
-		};
-		const activeComplications = sealed.activeComplications ?? [];
+		},
+		activeComplications: sealed.activeComplications ?? [],
+		contentPacksA,
+		contentPacksB,
+		activePackId: sealed.activePackId ?? "A",
+		objectives: Array.isArray(sealed.objectives) ? sealed.objectives : [],
+	};
+	if (state.isComplete) state.outcome = outcomeOfCompletedGame(state);
 
-		const objectives: Objective[] = Array.isArray(sealed.objectives)
-			? (sealed.objectives as Objective[])
-			: [];
-
-		const state: GameState = {
-			isComplete: sealed.isComplete,
-			personas,
-			contentPack,
-			setting,
-			weather,
-			timeOfDay,
-			round: meta.round,
-			world,
-			budgets,
-			conversationLogs,
-			exhausted,
-			personaSpatial,
-			complicationSchedule,
-			activeComplications,
-			contentPacksA,
-			contentPacksB,
-			activePackId: sealed.activePackId ?? "A",
-			objectives: structuredClone(objectives),
-		};
-		if (state.isComplete) state.outcome = outcomeOfCompletedGame(state);
-
-		return {
-			kind: "ok",
-			state,
-			createdAt: meta.createdAt,
-			lastSavedAt: meta.lastSavedAt,
-			epoch: typeof meta.epoch === "number" ? meta.epoch : 1,
-		};
-	} catch {
-		return { kind: "broken" };
-	}
+	return {
+		kind: "ok",
+		state,
+		createdAt: meta.createdAt,
+		lastSavedAt: meta.lastSavedAt,
+		epoch: typeof meta.epoch === "number" ? meta.epoch : 1,
+	};
 }
