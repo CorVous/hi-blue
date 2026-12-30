@@ -1789,6 +1789,49 @@ describe("renderBootstrapLoadingFlow — promise propagation", () => {
 		expect(getEl("#bootstrap-recovery").hasAttribute("hidden")).toBe(false);
 	});
 
+	it.each([
+		"#cap-hit",
+		"#bootstrap-recovery",
+	])("keeps %s behind an open session picker until the picker closes", async (blocker) => {
+		const { CapHitError } = await import("../llm-client.js");
+		let failPacks: (err: unknown) => void = () => undefined;
+		mockBootstrap({
+			generateNewGameAssetsSplit: () =>
+				assetSplit({
+					contentPacksPromise: new Promise((_resolve, reject) => {
+						failPacks = reject;
+					}),
+				}),
+		});
+		const { flowPromise } = await startLoadingFlow();
+		const { registerView, renderApp, setPickerOpen } = await import(
+			"../render-app.js"
+		);
+		registerView("game", (await import("../views/game.js")).renderGame);
+		registerView(
+			"sessions",
+			(await import("../views/sessions.js")).renderSessions,
+		);
+		setPickerOpen(true);
+		renderApp(getMain());
+		expect(getMain().dataset.view).toBe("sessions");
+
+		failPacks(
+			blocker === "#cap-hit"
+				? new CapHitError(CAP_HIT)
+				: new Error("content pack generation failed"),
+		);
+		await flowPromise;
+		expect(getEl(blocker).hidden).toBe(true);
+		expect(getEl("#sessions-screen").hidden).toBe(false);
+
+		setPickerOpen(false);
+		renderApp(getMain());
+		expect(getMain().dataset.view).toBe("game");
+		expect(getEl(blocker).hidden).toBe(false);
+		expect(getEl("#panels").hidden).toBe(true);
+	});
+
 	async function regenerateAfterFailedPacks() {
 		let rejectRegeneratedPacks: (err: unknown) => void = () => undefined;
 		mockBootstrap({
