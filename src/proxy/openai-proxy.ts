@@ -346,12 +346,11 @@ function parseUsageJson(text: string): ParsedUsage | null {
 	if (typeof parsed !== "object" || parsed === null) return null;
 	const promptTokens = parsed.usage?.prompt_tokens;
 	const completionTokens = parsed.usage?.completion_tokens;
-	if (
-		typeof promptTokens !== "number" ||
-		typeof completionTokens !== "number"
-	) {
-		return null;
-	}
+	const costUsd =
+		typeof parsed.usage?.cost === "number" ? parsed.usage.cost : undefined;
+	const tokensReported =
+		typeof promptTokens === "number" && typeof completionTokens === "number";
+	if (!tokensReported && costUsd === undefined) return null;
 	const cachedFromOpenAi = parsed.usage?.prompt_tokens_details?.cached_tokens;
 	const cachedFromAnthropic = parsed.usage?.cache_read_input_tokens;
 	const cachedTokens =
@@ -360,11 +359,9 @@ function parseUsageJson(text: string): ParsedUsage | null {
 			: typeof cachedFromAnthropic === "number"
 				? cachedFromAnthropic
 				: undefined;
-	const costUsd =
-		typeof parsed.usage?.cost === "number" ? parsed.usage.cost : undefined;
 	return {
-		promptTokens,
-		completionTokens,
+		promptTokens: promptTokens ?? 0,
+		completionTokens: completionTokens ?? 0,
 		...(cachedTokens !== undefined ? { cachedTokens } : {}),
 		...(costUsd !== undefined ? { costUsd } : {}),
 	};

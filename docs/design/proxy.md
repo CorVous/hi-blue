@@ -144,12 +144,16 @@ does not; see "Streaming settlement" below.
   `usage.cost` (USD), it already includes any prompt-cache discount the
   provider applied, so `resolveCostMicroUsd` uses it. Only without it does
   the proxy re-derive cost from token counts and `/models` pricing.
+  A usage block that has a cost but lacks a token count is still charged. It
+  used to count as no usage and refund the whole pre-charge, so that spend
+  never reached the daily caps.
 - **Cached-token counts are diagnostics only.** They are read from either
   the OpenAI shape (`prompt_tokens_details.cached_tokens`) or the Anthropic
   shape (`cache_read_input_tokens`) and logged as `[cache] ...`. They are
   never priced directly.
 - **Missing or unparseable usage on a completed response means a full
-  refund**, not keeping the estimate. A body or SSE `data:` line that parses
+  refund**, not keeping the estimate. Usage counts as missing when it has
+  neither a cost nor both token counts. A body or SSE `data:` line that parses
   to JSON but not to an object (`null`, a number, a string) counts as having
   no usage; reading `.usage` off it would throw, turning the whole-response
   path into a 500 with no CORS headers and no refund, and erroring the

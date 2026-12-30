@@ -679,6 +679,39 @@ describe("cost-guard integration — POST /v1/chat/completions", () => {
 			await resp.text();
 			await waitForCounter(kv(), perIpKey(ip, Date.now()), "1500");
 		});
+
+		it("streaming: charges usage.cost when the token counts are missing", async () => {
+			const ip = "11.0.0.4";
+			stubUpstream('data: {"usage":{"cost":0.0002}}\n\ndata: [DONE]\n\n');
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
+			await waitForCounters(ip, "200");
+		});
+
+		it("non-streaming: charges usage.cost when a token count is missing", async () => {
+			const ip = "11.0.0.5";
+			stubUpstream(
+				JSON.stringify({ usage: { prompt_tokens: 300, cost: 0.00015 } }),
+				200,
+				JSON_HEADERS,
+			);
+
+			await postChatFrom(ip, { messages: USER_HI });
+
+			await waitForCounters(ip, "150");
+		});
+
+		it("refunds in full when neither the cost nor both token counts are reported", async () => {
+			const ip = "11.0.0.6";
+			stubUpstream('data: {"usage":{"prompt_tokens":500}}\n\ndata: [DONE]\n\n');
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
+			await waitForCounters(ip, "0");
+		});
 	});
 });
 
