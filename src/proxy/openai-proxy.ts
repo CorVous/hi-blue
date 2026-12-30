@@ -1,4 +1,8 @@
-import { PINNED_MODEL, PINNED_PROVIDER_ROUTING } from "../model.js";
+import {
+	OPENROUTER_API_URL,
+	PINNED_MODEL,
+	PINNED_PROVIDER_ROUTING,
+} from "../model.js";
 import {
 	computeCostMicroUsd,
 	getModelPricing,
@@ -15,7 +19,7 @@ import {
 
 export { PINNED_MODEL };
 
-export const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+export const OPENROUTER_URL = `${OPENROUTER_API_URL}/chat/completions`;
 
 const UNPARSEABLE_BODY = Symbol("unparseable-body");
 const SSE_DATA_PREFIX = "data:";
