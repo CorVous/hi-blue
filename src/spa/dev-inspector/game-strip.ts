@@ -1,6 +1,7 @@
 import type { GameSession } from "../game/game-session";
 import type { GameState, Objective } from "../game/types";
 import { isObjectiveSatisfied } from "../game/win-condition";
+import { createDetails, findField } from "./dom.js";
 
 function computeSpentUsd(state: GameState): string {
 	let totalSpent = 0;
@@ -140,13 +141,12 @@ export function renderGameStrip(
 		containerEl.appendChild(line);
 	});
 
-	const details = doc.createElement("details");
-	details.className = "dev-strip-details";
+	const details = createDetails(
+		doc,
+		"dev-strip-details",
+		"objectives + complications",
+	);
 	details.setAttribute("data-section", "strip-details");
-
-	const summary = doc.createElement("summary");
-	summary.textContent = "objectives + complications";
-	details.appendChild(summary);
 
 	details.appendChild(buildStripSection(doc, "objectives", "objectives"));
 	details.appendChild(
@@ -171,7 +171,7 @@ export function updateGameStripSummary(
 		for (const segment of segments) {
 			if (typeof segment === "string") continue;
 			const [field, value] = segment;
-			const span = line.querySelector(`[data-field="${field}"]`);
+			const span = findField(line, field);
 			if (span) span.textContent = value(state);
 		}
 	});

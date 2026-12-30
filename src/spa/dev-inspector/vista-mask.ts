@@ -1,6 +1,10 @@
 import type { AiId, GameState, GridPosition } from "../game/types.js";
 import { projectVista } from "../game/vista-projector.js";
 
+export function cellKey({ row, col }: GridPosition): string {
+	return `${row},${col}`;
+}
+
 export function vistaMaskForPosition(
 	observerRoomPosition: GridPosition,
 ): Set<string> {
@@ -8,7 +12,7 @@ export function vistaMaskForPosition(
 
 	for (const cell of projectVista(observerRoomPosition)) {
 		if (cell.isWall) continue;
-		mask.add(`${cell.position.row},${cell.position.col}`);
+		mask.add(cellKey(cell.position));
 	}
 
 	return mask;
