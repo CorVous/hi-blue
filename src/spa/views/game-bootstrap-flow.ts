@@ -23,7 +23,7 @@ import {
 	saveActiveSession,
 } from "../persistence/session-storage.js";
 import { renderApp } from "../render-app.js";
-import { dropListenersByCloning, setHidden } from "./dom.js";
+import { dropListenersByCloning } from "./dom.js";
 import {
 	activeSessionLabel,
 	animateSpinners,
@@ -35,6 +35,7 @@ import {
 	showPersistenceWarning,
 } from "./game-chrome.js";
 import {
+	setBootstrapRecoveryHidden,
 	setCapHitHidden,
 	setGameSurfaceHidden,
 	showRouteScreen,
@@ -42,7 +43,6 @@ import {
 
 const LOADING_PLACEHOLDER = "loading…";
 const PANEL_SPINNER_SELECTOR = ".panel-name .panel-spinner";
-const RECOVERY_SELECTOR = "#bootstrap-recovery";
 const REGENERATE_SELECTOR = "#bootstrap-recovery-regen";
 const ABANDON_SELECTOR = "#bootstrap-recovery-abandon";
 const BRIGHTNESS_WIPE_TAU_MS = 60_000;
@@ -129,7 +129,7 @@ function showWhatBlocksFlow(doc: Document, flow: LoadingFlow): void {
 	if (flow.blockedBy === null) return;
 	setGameSurfaceHidden(doc, true);
 	if (flow.blockedBy === "cap-hit") setCapHitHidden(doc, false);
-	else setHidden(doc, [RECOVERY_SELECTOR], false);
+	else setBootstrapRecoveryHidden(doc, false);
 }
 
 function loadingFlowAbandoned(flow: LoadingFlow): boolean {
@@ -290,7 +290,7 @@ async function handOverBootstrappedSession(
 }
 
 function dismissStaleBootstrapRecovery(doc: Document): void {
-	setHidden(doc, [RECOVERY_SELECTOR], true);
+	setBootstrapRecoveryHidden(doc, true);
 	dropListenersByCloning(doc, REGENERATE_SELECTOR);
 	dropListenersByCloning(doc, ABANDON_SELECTOR);
 }
@@ -378,7 +378,7 @@ async function runRegenerate(
 ): Promise<void> {
 	const { doc } = ctx;
 	flow.blockedBy = null;
-	setHidden(doc, [RECOVERY_SELECTOR], true);
+	setBootstrapRecoveryHidden(doc, true);
 	hidePersistenceWarning(doc);
 	setGameSurfaceHidden(doc, false);
 	showComposerAsLoading(ctx.promptInput);

@@ -14,6 +14,7 @@ export function showRouteScreen(doc: Document, shown: View): void {
 		setHidden(doc, SCREENS_BY_VIEW[view], view !== shown);
 	}
 	setHidden(doc, ["#endgame"], true);
+	setBootstrapRecoveryHidden(doc, true);
 	setHidden(doc, GLOBAL_CHROME, shown === "start");
 }
 
@@ -23,4 +24,11 @@ export function setGameSurfaceHidden(doc: Document, hidden: boolean): void {
 
 export function setCapHitHidden(doc: Document, hidden: boolean): void {
 	setHidden(doc, ["#cap-hit"], hidden);
+}
+
+export function setBootstrapRecoveryHidden(
+	doc: Document,
+	hidden: boolean,
+): void {
+	setHidden(doc, ["#bootstrap-recovery"], hidden);
 }

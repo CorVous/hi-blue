@@ -1,11 +1,13 @@
 import { expect, type Page, test } from "@playwright/test";
 import {
+	closePicker,
 	expectView,
 	expectVisibleSkippingRetryBackoff,
 	holdChatCompletions,
 	isDualContentPackRequest,
 	isSynthesisRequest,
 	logIn,
+	openPicker,
 	recordChatRequests,
 	routeChatCompletions,
 	SKIP_DIALUP_URL,
@@ -71,7 +73,7 @@ test("regen button: disabled while regenerating, enabled again after a retryable
 	expect(synthesisRequests).toHaveLength(1);
 });
 
-test("abandon returns to start with the broken reason, and its banner does not follow the player into the game", async ({
+test("abandon returns to start with the broken reason, and neither banner follows the player into the game", async ({
 	page,
 }) => {
 	let failContentPacks = true;
@@ -83,19 +85,39 @@ test("abandon returns to start with the broken reason, and its banner does not f
 	);
 
 	await openGameSkippingRetryBackoff(page);
-	await expectVisibleSkippingRetryBackoff(
-		page,
-		page.locator("#bootstrap-recovery"),
-	);
+	const recovery = page.locator("#bootstrap-recovery");
+	await expectVisibleSkippingRetryBackoff(page, recovery);
 	await page.locator("#bootstrap-recovery-abandon").click();
 
 	const warning = page.locator("#persistence-warning");
 	await expectView(page, "start", { timeout: 5_000 });
 	await expect(page.locator("main")).toHaveAttribute("data-reason", "broken");
 	await expect(warning).toBeVisible();
+	await expect(recovery).toBeHidden();
 
 	failContentPacks = false;
 	await logInWhenBeginIsReady(page);
 	await expect(page.locator("#composer")).toBeVisible({ timeout: 30_000 });
 	await expect(warning).toBeHidden();
+	await expect(recovery).toBeHidden();
+});
+
+test("the session picker covers the recovery banner, and closing the picker brings it back", async ({
+	page,
+}) => {
+	await stubChatCompletions(page);
+	await routeChatCompletions(page, isDualContentPackRequest, (route) =>
+		route.abort("failed"),
+	);
+
+	await openGameSkippingRetryBackoff(page);
+	const recovery = page.locator("#bootstrap-recovery");
+	await expectVisibleSkippingRetryBackoff(page, recovery);
+
+	await openPicker(page);
+	await expect(recovery).toBeHidden();
+
+	await closePicker(page);
+	await expect(recovery).toBeVisible();
+	await expect(page.locator("#panels")).toBeHidden();
 });
