@@ -284,9 +284,8 @@ async function relayStreamedResponse(
 		if (data === SSE_STREAM_END_MARKER) return;
 		const parsed = parseUsageJson(data);
 		if (parsed === null) return;
-		const wouldReplaceReportedCost =
-			parsed.tokens === undefined && usage?.costUsd !== undefined;
-		if (!wouldReplaceReportedCost) usage = parsed;
+		const costSoFar = usage?.costUsd ?? 0;
+		if (costSoFar === 0 || (parsed.costUsd ?? 0) > costSoFar) usage = parsed;
 	};
 
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
@@ -370,10 +369,9 @@ function parseUsageJson(text: string): ParsedUsage | null {
 				: undefined;
 	const cached = cachedTokens !== undefined ? { cachedTokens } : {};
 	const costUsd = parsed.usage?.cost;
-	if (isChargeableCost(costUsd)) {
-		return { ...cached, costUsd, ...(tokens ? { tokens } : {}) };
-	}
-	return tokens ? { ...cached, tokens } : null;
+	if (!isChargeableCost(costUsd)) return tokens ? { ...cached, tokens } : null;
+	if (tokens) return { ...cached, tokens, costUsd };
+	return costUsd > 0 ? { ...cached, costUsd } : null;
 }
 
 async function resolveCostMicroUsd(

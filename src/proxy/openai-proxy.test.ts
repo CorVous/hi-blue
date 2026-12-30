@@ -713,28 +713,58 @@ describe("cost-guard integration — POST /v1/chat/completions", () => {
 			await waitForCounters(ip, "0");
 		});
 
-		it("a later cost-only chunk does not replace a cost already reported", async () => {
+		const TOKENS_WORTH_1500 = { prompt_tokens: 500, completion_tokens: 1000 };
+
+		it.each([
+			["cost, then tokens", [{ cost: 0.003 }, TOKENS_WORTH_1500], "3000"],
+			[
+				"tokens with a cost, then tokens",
+				[{ ...TOKENS_WORTH_1500, cost: 0.003 }, TOKENS_WORTH_1500],
+				"3000",
+			],
+			[
+				"tokens with a cost, then a negative cost",
+				[
+					{ ...TOKENS_WORTH_1500, cost: 0.003 },
+					{ ...TOKENS_WORTH_1500, cost: -1 },
+				],
+				"3000",
+			],
+			[
+				"tokens with a cost, then cost 0",
+				[{ ...TOKENS_WORTH_1500, cost: 0.003 }, { cost: 0 }],
+				"3000",
+			],
+			[
+				"a higher cost, then a lower one",
+				[{ cost: 0.003 }, { cost: 0.0002 }],
+				"3000",
+			],
+			[
+				"a lower cost, then a higher one",
+				[{ cost: 0.0002 }, { ...TOKENS_WORTH_1500, cost: 0.003 }],
+				"3000",
+			],
+			["cost 0, then a cost", [{ cost: 0 }, { cost: 0.003 }], "3000"],
+			["tokens, then a cost", [TOKENS_WORTH_1500, { cost: 0.0002 }], "200"],
+			["tokens, then cost 0", [TOKENS_WORTH_1500, { cost: 0 }], "1500"],
+			[
+				"free tokens, then tokens",
+				[{ ...TOKENS_WORTH_1500, cost: 0 }, TOKENS_WORTH_1500],
+				"1500",
+			],
+			["free tokens only", [{ ...TOKENS_WORTH_1500, cost: 0 }], "0"],
+		])("several usage chunks in one stream: %s", async (_label, usages, expected) => {
 			const ip = "11.0.0.7";
-			stubUpstream(
-				'data: {"usage":{"prompt_tokens":500,"completion_tokens":1000,"cost":0.003}}\n\ndata: {"usage":{"cost":0}}\n\ndata: [DONE]\n\n',
+			const chunks = usages.map(
+				(usage) => `data: ${JSON.stringify({ usage })}\n\n`,
 			);
+			stubUpstream(`${chunks.join("")}data: [DONE]\n\n`);
 
 			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
 
 			await resp.text();
-			await waitForCounters(ip, "3000");
-		});
-
-		it("a cost-only chunk wins over earlier token counts that had no cost", async () => {
-			const ip = "11.0.0.8";
-			stubUpstream(
-				'data: {"usage":{"prompt_tokens":500,"completion_tokens":1000}}\n\ndata: {"usage":{"cost":0.0002}}\n\ndata: [DONE]\n\n',
-			);
-
-			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
-
-			await resp.text();
-			await waitForCounters(ip, "200");
+			await waitForCounters(ip, expected);
 		});
 
 		it.each([
@@ -761,10 +791,17 @@ describe("cost-guard integration — POST /v1/chat/completions", () => {
 			await waitForCounters(ip, expected);
 		});
 
-		it("a broken stream settles on a cost-only chunk it already sent", async () => {
+		it.each([
+			["settles on a cost it already sent", 0.0002, "200"],
+			[
+				"keeps the pre-charge when it only sent cost 0",
+				0,
+				String(VITEST_CONFIG_PRE_CHARGE_MICRO_USD),
+			],
+		])("a broken stream %s", async (_label, cost, expected) => {
 			const ip = "11.0.0.10";
 			const costChunk = new TextEncoder().encode(
-				'data: {"usage":{"cost":0.0002}}\n\n',
+				`data: ${JSON.stringify({ usage: { cost } })}\n\n`,
 			);
 			let pulls = 0;
 			stubUpstream(
@@ -780,7 +817,9 @@ describe("cost-guard integration — POST /v1/chat/completions", () => {
 			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
 
 			await resp.text().catch(() => undefined);
-			await waitForCounters(ip, "200");
+			await waitForCounters(ip, expected);
+			await new Promise((r) => setTimeout(r, 50));
+			await waitForCounters(ip, expected);
 		});
 	});
 });
