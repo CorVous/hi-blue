@@ -1,27 +1,28 @@
 import { expect, type Page, test } from "@playwright/test";
-import { SKIP_DIALUP_URL } from "./helpers";
+import { SKIP_DIALUP_URL, stubChatCompletions } from "./helpers";
 
-function animationNamesOnStageAndCursor(page: Page): Promise<string[]> {
-	return page.evaluate(() => {
+function addBlinkingCursor(page: Page): Promise<void> {
+	return page.locator("#dial").evaluate((dial) => {
 		const cursor = document.createElement("span");
 		cursor.className = "blinkonly";
-		document.querySelector("#dial")?.appendChild(cursor);
-		return [document.querySelector("#stage"), cursor].map((el) =>
-			el ? getComputedStyle(el).animationName : "missing",
-		);
+		dial.appendChild(cursor);
 	});
 }
 
 test("the stage flicker and the blinking cursor stop when the player prefers reduced motion", async ({
 	page,
 }) => {
+	await stubChatCompletions(page);
 	await page.emulateMedia({ reducedMotion: "no-preference" });
 	await page.goto(SKIP_DIALUP_URL);
-	expect(await animationNamesOnStageAndCursor(page)).toEqual([
-		"crt-flicker",
-		"blink",
-	]);
+	await addBlinkingCursor(page);
+
+	const stage = page.locator("#stage");
+	const cursor = page.locator("#dial .blinkonly");
+	await expect(stage).toHaveCSS("animation-name", "crt-flicker");
+	await expect(cursor).toHaveCSS("animation-name", "blink");
 
 	await page.emulateMedia({ reducedMotion: "reduce" });
-	expect(await animationNamesOnStageAndCursor(page)).toEqual(["none", "none"]);
+	await expect(stage).toHaveCSS("animation-name", "none");
+	await expect(cursor).toHaveCSS("animation-name", "none");
 });
