@@ -2,11 +2,9 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const script = path.resolve(__dirname, "../check-no-comments.mjs");
+const script = path.resolve(import.meta.dirname, "../check-no-comments.mjs");
 
 const sourcesToCheck = new Map<string, string>();
 const flaggedByName = new Map<string, number[]>();

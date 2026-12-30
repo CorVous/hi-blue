@@ -15,10 +15,10 @@ export type RenderReason = DispatcherReason | "legacy-save-discarded" | "stuck";
 
 export interface RenderOpts {
 	reason?: RenderReason | null;
-	schemaVersion?: number;
+	schemaVersion?: number | undefined;
 }
 
-export type ViewRenderer = (
+type ViewRenderer = (
 	root: HTMLElement,
 	opts?: RenderOpts,
 ) => Promise<void> | void;
@@ -39,26 +39,15 @@ export function isPickerOpen(): boolean {
 	return pickerOpen;
 }
 
-export function togglePickerOpen(): void {
-	pickerOpen = !pickerOpen;
-}
-
 export function setBootReason(reason: RenderReason | null): void {
 	pendingBootReason = reason;
 }
 
-function pendingBootstrapOwnsFreshSession(
-	view: View,
-	verdict: DispatcherVerdict,
-): boolean {
-	const sessionIsFresh =
-		verdict.reason === "empty" || verdict.reason === "no-active-pointer";
-	return (
-		view === "start" &&
-		!pickerOpen &&
-		getPendingBootstrap() !== undefined &&
-		sessionIsFresh
-	);
+function readActiveSessionVerdict(): DispatcherVerdict {
+	return dispatchActiveSession({
+		activeSessionId: getActiveSessionId(),
+		loadResult: loadActiveSession(),
+	});
 }
 
 function takeEffectiveReason(
@@ -78,44 +67,27 @@ export function renderApp(
 	root: HTMLElement,
 	opts?: RenderOpts,
 ): Promise<void> | void {
-	let snapshot = {
-		activeSessionId: getActiveSessionId(),
-		loadResult: loadActiveSession(),
-	};
-	let verdict = dispatchActiveSession(snapshot);
+	let verdict = readActiveSessionVerdict();
 	if (verdict.needsMint) {
 		mintAndActivateNewSession();
-		snapshot = {
-			activeSessionId: getActiveSessionId(),
-			loadResult: loadActiveSession(),
-		};
-		verdict = dispatchActiveSession(snapshot);
+		verdict = readActiveSessionVerdict();
 	}
 
 	const derived = currentView({ verdict, pickerOpen });
-	const view: View = pendingBootstrapOwnsFreshSession(derived.view, verdict)
-		? "game"
-		: derived.view;
-	const effectiveReason = takeEffectiveReason(derived.reason, opts);
+	const pendingBootstrapOwnsFreshSession =
+		derived.view === "start" && getPendingBootstrap() !== undefined;
+	const view = pendingBootstrapOwnsFreshSession ? "game" : derived.view;
+	const reason = takeEffectiveReason(derived.reason, opts);
 
 	root.dataset.view = view;
-	if (effectiveReason !== null) {
-		root.dataset.reason = effectiveReason;
-	} else {
-		delete root.dataset.reason;
-	}
+	if (reason !== null) root.dataset.reason = reason;
+	else delete root.dataset.reason;
 
-	let effectiveSchemaVersion: number | undefined;
-	if (effectiveReason === "version-mismatch") {
-		effectiveSchemaVersion = opts?.schemaVersion ?? verdict.schemaVersion;
-	}
-
-	const renderer = renderers.get(view);
-	if (!renderer) return;
-	return renderer(root, {
-		reason: effectiveReason,
-		...(effectiveSchemaVersion !== undefined
-			? { schemaVersion: effectiveSchemaVersion }
-			: {}),
+	return renderers.get(view)?.(root, {
+		reason,
+		schemaVersion:
+			reason === "version-mismatch"
+				? (opts?.schemaVersion ?? verdict.schemaVersion)
+				: undefined,
 	});
 }

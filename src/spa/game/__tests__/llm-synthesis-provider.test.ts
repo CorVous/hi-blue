@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CapHitError, HttpStatusError } from "../../llm-client.js";
+import {
+	CapHitError,
+	HttpStatusError,
+	type JsonCompletionResult,
+} from "../../llm-client.js";
 import type { SynthesisInput } from "../llm-synthesis-provider.js";
 import {
 	BrowserSynthesisProvider,
@@ -7,6 +11,7 @@ import {
 	SYNTHESIS_SYSTEM_PROMPT,
 	SynthesisError,
 } from "../llm-synthesis-provider.js";
+import { jsonModeReply } from "./fixtures/json-mode-reply.js";
 
 const INPUT_A: SynthesisInput = {
 	id: "a1b2",
@@ -43,26 +48,14 @@ const CANNED_PERSONAS = [
 	},
 ];
 
-interface ChatMessage {
-	content: string | null;
-	reasoning: string | null;
-}
-
-function chatCompletionResponse(message: ChatMessage): Response {
+function chatCompletionResponse(message: JsonCompletionResult): Response {
 	return new Response(JSON.stringify({ choices: [{ message }] }), {
 		status: 200,
 		headers: { "Content-Type": "application/json" },
 	});
 }
 
-function contentMessage(payload: unknown): ChatMessage {
-	return {
-		content: typeof payload === "string" ? payload : JSON.stringify(payload),
-		reasoning: null,
-	};
-}
-
-function stubFetchAlwaysAnswering(message: ChatMessage) {
+function stubFetchAlwaysAnswering(message: JsonCompletionResult) {
 	const fetchMock = vi
 		.fn()
 		.mockImplementation(() => Promise.resolve(chatCompletionResponse(message)));
@@ -164,7 +157,7 @@ describe("BrowserSynthesisProvider", () => {
 	});
 
 	it("parses content when present and returns blurbs", async () => {
-		stubFetchAlwaysAnswering(contentMessage({ personas: CANNED_PERSONAS }));
+		stubFetchAlwaysAnswering(jsonModeReply({ personas: CANNED_PERSONAS }));
 
 		const result = await new BrowserSynthesisProvider().synthesizePersonas(
 			THREE_INPUTS,
@@ -188,10 +181,10 @@ describe("BrowserSynthesisProvider", () => {
 		const fetchMock = vi
 			.fn()
 			.mockResolvedValueOnce(
-				chatCompletionResponse(contentMessage("not-json{{{")),
+				chatCompletionResponse(jsonModeReply("not-json{{{")),
 			)
 			.mockResolvedValueOnce(
-				chatCompletionResponse(contentMessage({ personas: CANNED_PERSONAS })),
+				chatCompletionResponse(jsonModeReply({ personas: CANNED_PERSONAS })),
 			);
 		vi.stubGlobal("fetch", fetchMock);
 
@@ -203,7 +196,7 @@ describe("BrowserSynthesisProvider", () => {
 	});
 
 	it("on two consecutive transient failures, throws on the second", async () => {
-		const fetchMock = stubFetchAlwaysAnswering(contentMessage("not-json{{{"));
+		const fetchMock = stubFetchAlwaysAnswering(jsonModeReply("not-json{{{"));
 
 		await expect(
 			new BrowserSynthesisProvider().synthesizePersonas(THREE_INPUTS),
@@ -257,7 +250,7 @@ describe("BrowserSynthesisProvider", () => {
 					retryAfterSec: 4,
 				}),
 			)
-			.mockResolvedValueOnce(contentMessage({ personas: CANNED_PERSONAS }));
+			.mockResolvedValueOnce(jsonModeReply({ personas: CANNED_PERSONAS }));
 
 		const promise = new BrowserSynthesisProvider({
 			chatFn,
@@ -285,7 +278,7 @@ describe("BrowserSynthesisProvider", () => {
 					retryAfterSec: 3_600,
 				}),
 			)
-			.mockResolvedValueOnce(contentMessage({ personas: CANNED_PERSONAS }));
+			.mockResolvedValueOnce(jsonModeReply({ personas: CANNED_PERSONAS }));
 
 		const promise = new BrowserSynthesisProvider({
 			chatFn,
@@ -373,7 +366,7 @@ describe("BrowserSynthesisProvider", () => {
 			{ personas: personasWith([{ blurb: "   \n\t" }]) },
 		],
 	])("throws SynthesisError when %s", async (_label, payload) => {
-		stubFetchAlwaysAnswering(contentMessage(payload));
+		stubFetchAlwaysAnswering(jsonModeReply(payload));
 
 		await expect(
 			new BrowserSynthesisProvider().synthesizePersonas(THREE_INPUTS),
@@ -382,7 +375,7 @@ describe("BrowserSynthesisProvider", () => {
 
 	it("returns voiceExamples when valid 3-entry array provided", async () => {
 		stubFetchAlwaysAnswering(
-			contentMessage({
+			jsonModeReply({
 				personas: personasWith([
 					{ voiceExamples: ["line one.", "line two.", "line three."] },
 				]),

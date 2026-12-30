@@ -6,81 +6,52 @@ import {
 	interestingObjects,
 	obstacles,
 } from "../pack-selectors.js";
-import type { ContentPack, WorldEntity } from "../types.js";
-
-function makePack(overrides?: Partial<ContentPack>): ContentPack {
-	return {
-		setting: "test",
-		weather: "clear",
-		timeOfDay: "noon",
-		entities: [],
-		wallName: "test wall",
-		aiStarts: {},
-		...overrides,
-	};
-}
+import type { WorldEntity } from "../types.js";
+import { makeEntity } from "./fixtures/make-game-state.js";
+import { makeTestPack } from "./fixtures/make-test-pack.js";
 
 function makeCarryPairEntities(
 	i: number,
 	withPairsWithSpaceId = true,
 ): [WorldEntity, WorldEntity] {
 	const spaceId = `space-${i}`;
-	const object: WorldEntity = {
-		id: `obj-${i}`,
-		kind: "objective_object",
-		name: `object ${i}`,
-		examineDescription: "An object.",
-		holder: { row: 0, col: i },
-	};
-	if (withPairsWithSpaceId) object.pairsWithSpaceId = spaceId;
-	const space: WorldEntity = {
-		id: spaceId,
-		kind: "objective_space",
-		name: `space ${i}`,
-		examineDescription: "A space.",
-		holder: { row: 1, col: i },
-	};
-	return [object, space];
+	return [
+		makeEntity(
+			`obj-${i}`,
+			"objective_object",
+			{ row: 0, col: i },
+			withPairsWithSpaceId ? { pairsWithSpaceId: spaceId } : {},
+		),
+		makeEntity(spaceId, "objective_space", { row: 1, col: i }),
+	];
 }
 
 function makeInterestingObject(index: number): WorldEntity {
-	return {
-		id: `interesting-${index}`,
-		kind: "interesting_object",
-		name: `interesting ${index}`,
-		examineDescription: "Interesting.",
-		holder: { row: 2, col: index },
-	};
+	return makeEntity(`interesting-${index}`, "interesting_object", {
+		row: 2,
+		col: index,
+	});
 }
 
 function makeBoundSpace(index: number): WorldEntity {
-	return {
-		id: `bound-space-${index}`,
-		kind: "objective_space",
-		name: `bound space ${index}`,
-		examineDescription: "A bound space.",
-		holder: { row: 3, col: index },
-	};
+	return makeEntity(`bound-space-${index}`, "objective_space", {
+		row: 3,
+		col: index,
+	});
 }
 
 function makeObstacle(index: number): WorldEntity {
-	return {
-		id: `obstacle-${index}`,
-		kind: "obstacle",
-		name: `obstacle ${index}`,
-		examineDescription: "An obstacle.",
-		holder: { row: 4, col: index },
-	};
+	return makeEntity(`obstacle-${index}`, "obstacle", { row: 4, col: index });
 }
 
 describe("carryPairs", () => {
 	it("returns empty array for an empty pack", () => {
-		expect(carryPairs(makePack())).toEqual([]);
+		expect(carryPairs(makeTestPack([]))).toEqual([]);
 	});
 
 	it("returns pairs derived from entities (in object-iteration order)", () => {
 		const entities = [...makeCarryPairEntities(0), ...makeCarryPairEntities(1)];
-		const pack = makePack({ entities });
+		const pack = makeTestPack(entities);
 		const result = carryPairs(pack);
 		expect(result).toHaveLength(2);
 		expect(result[0]?.object.id).toBe("obj-0");
@@ -91,7 +62,7 @@ describe("carryPairs", () => {
 
 	it("does not mutate the original pack", () => {
 		const entities = makeCarryPairEntities(0);
-		const pack = makePack({ entities });
+		const pack = makeTestPack(entities);
 		const result = carryPairs(pack);
 		result.push({ object: entities[0], space: entities[1] });
 		expect(pack.entities).toHaveLength(2);
@@ -100,13 +71,13 @@ describe("carryPairs", () => {
 
 describe("interestingObjects", () => {
 	it("returns empty array for an empty pack", () => {
-		expect(interestingObjects(makePack())).toEqual([]);
+		expect(interestingObjects(makeTestPack([]))).toEqual([]);
 	});
 
 	it("returns interesting objects in insertion order", () => {
 		const io0 = makeInterestingObject(0);
 		const io1 = makeInterestingObject(1);
-		const pack = makePack({ entities: [io0, io1] });
+		const pack = makeTestPack([io0, io1]);
 		const result = interestingObjects(pack);
 		expect(result).toHaveLength(2);
 		expect(result[0]).toBe(io0);
@@ -115,20 +86,18 @@ describe("interestingObjects", () => {
 
 	it("does not mutate the original pack", () => {
 		const io0 = makeInterestingObject(0);
-		const pack = makePack({ entities: [io0] });
+		const pack = makeTestPack([io0]);
 		const result = interestingObjects(pack);
 		result.push(makeInterestingObject(99));
 		expect(pack.entities).toHaveLength(1);
 	});
 
 	it("only returns interesting objects (kind isolation)", () => {
-		const pack = makePack({
-			entities: [
-				...makeCarryPairEntities(0),
-				makeInterestingObject(0),
-				makeObstacle(0),
-			],
-		});
+		const pack = makeTestPack([
+			...makeCarryPairEntities(0),
+			makeInterestingObject(0),
+			makeObstacle(0),
+		]);
 		const result = interestingObjects(pack);
 		expect(result).toHaveLength(1);
 		expect(result[0]?.kind).toBe("interesting_object");
@@ -137,14 +106,14 @@ describe("interestingObjects", () => {
 
 describe("obstacles", () => {
 	it("returns empty array for an empty pack", () => {
-		expect(obstacles(makePack())).toEqual([]);
+		expect(obstacles(makeTestPack([]))).toEqual([]);
 	});
 
 	it("returns obstacles in insertion order", () => {
 		const o0 = makeObstacle(0);
 		const o1 = makeObstacle(1);
 		const o2 = makeObstacle(2);
-		const pack = makePack({ entities: [o0, o1, o2] });
+		const pack = makeTestPack([o0, o1, o2]);
 		const result = obstacles(pack);
 		expect(result.map((e) => e.id)).toEqual([
 			"obstacle-0",
@@ -155,20 +124,18 @@ describe("obstacles", () => {
 
 	it("does not mutate the original pack", () => {
 		const o0 = makeObstacle(0);
-		const pack = makePack({ entities: [o0] });
+		const pack = makeTestPack([o0]);
 		const result = obstacles(pack);
 		result.push(makeObstacle(99));
 		expect(pack.entities).toHaveLength(1);
 	});
 
 	it("only returns obstacles (kind isolation)", () => {
-		const pack = makePack({
-			entities: [
-				...makeCarryPairEntities(0),
-				makeInterestingObject(0),
-				makeObstacle(0),
-			],
-		});
+		const pack = makeTestPack([
+			...makeCarryPairEntities(0),
+			makeInterestingObject(0),
+			makeObstacle(0),
+		]);
 		const result = obstacles(pack);
 		expect(result).toHaveLength(1);
 		expect(result[0]?.kind).toBe("obstacle");
@@ -177,21 +144,21 @@ describe("obstacles", () => {
 
 describe("boundSpaces", () => {
 	it("returns empty array when pack has no objective_space entities", () => {
-		const pack = makePack();
+		const pack = makeTestPack([]);
 		expect(boundSpaces(pack)).toEqual([]);
 	});
 
 	it("returns bound spaces in insertion order when there are no carry pairs", () => {
 		const bs0 = makeBoundSpace(0);
 		const bs1 = makeBoundSpace(1);
-		const pack = makePack({ entities: [bs0, bs1] });
+		const pack = makeTestPack([bs0, bs1]);
 		const result = boundSpaces(pack);
 		expect(result.map((e) => e.id)).toEqual(["bound-space-0", "bound-space-1"]);
 	});
 
 	it("does not mutate the original pack", () => {
 		const bs0 = makeBoundSpace(0);
-		const pack = makePack({ entities: [bs0] });
+		const pack = makeTestPack([bs0]);
 		const result = boundSpaces(pack);
 		result.push(makeBoundSpace(99));
 		expect(pack.entities).toHaveLength(1);
@@ -200,9 +167,7 @@ describe("boundSpaces", () => {
 	it("excludes objective_space entities referenced by a pairsWithSpaceId and keeps the unreferenced ones", () => {
 		const [pairObj, pairSpace] = makeCarryPairEntities(0);
 		const genuineBound = makeBoundSpace(1);
-		const pack = makePack({
-			entities: [pairObj, pairSpace, genuineBound],
-		});
+		const pack = makeTestPack([pairObj, pairSpace, genuineBound]);
 		const result = boundSpaces(pack);
 		expect(result).toHaveLength(1);
 		expect(result[0]?.id).toBe("bound-space-1");
@@ -211,7 +176,7 @@ describe("boundSpaces", () => {
 	it("handles objective_object without pairsWithSpaceId gracefully", () => {
 		const [pairObj, pairSpace] = makeCarryPairEntities(0, false);
 		const bs0 = makeBoundSpace(0);
-		const pack = makePack({ entities: [pairObj, pairSpace, bs0] });
+		const pack = makeTestPack([pairObj, pairSpace, bs0]);
 		const result = boundSpaces(pack);
 		expect(result.map((e) => e.id)).toEqual(["space-0", "bound-space-0"]);
 	});
@@ -219,13 +184,14 @@ describe("boundSpaces", () => {
 
 describe("carryObjectById", () => {
 	it("returns undefined for an empty pack", () => {
-		expect(carryObjectById("anything", makePack())).toBeUndefined();
+		expect(carryObjectById("anything", makeTestPack([]))).toBeUndefined();
 	});
 
 	it("returns the matching carry object", () => {
-		const pack = makePack({
-			entities: [...makeCarryPairEntities(0), ...makeCarryPairEntities(1)],
-		});
+		const pack = makeTestPack([
+			...makeCarryPairEntities(0),
+			...makeCarryPairEntities(1),
+		]);
 		const result = carryObjectById("obj-1", pack);
 		expect(result).toBeDefined();
 		expect(result?.id).toBe("obj-1");
@@ -233,21 +199,20 @@ describe("carryObjectById", () => {
 	});
 
 	it("returns undefined when id does not match any carry object", () => {
-		const pack = makePack({
-			entities: [...makeCarryPairEntities(0), ...makeCarryPairEntities(1)],
-		});
+		const pack = makeTestPack([
+			...makeCarryPairEntities(0),
+			...makeCarryPairEntities(1),
+		]);
 		expect(carryObjectById("missing", pack)).toBeUndefined();
 	});
 
 	it("does not match by carry-space id, interesting-object id, bound-space id, or obstacle id", () => {
-		const pack = makePack({
-			entities: [
-				...makeCarryPairEntities(0),
-				makeInterestingObject(0),
-				makeBoundSpace(0),
-				makeObstacle(0),
-			],
-		});
+		const pack = makeTestPack([
+			...makeCarryPairEntities(0),
+			makeInterestingObject(0),
+			makeBoundSpace(0),
+			makeObstacle(0),
+		]);
 		expect(carryObjectById("space-0", pack)).toBeUndefined();
 		expect(carryObjectById("interesting-0", pack)).toBeUndefined();
 		expect(carryObjectById("bound-space-0", pack)).toBeUndefined();
@@ -258,24 +223,22 @@ describe("carryObjectById", () => {
 	it("picks the first match if duplicate ids exist (insertion order)", () => {
 		const pair0 = makeCarryPairEntities(0);
 		const pair1 = makeCarryPairEntities(0);
-		const pack = makePack({ entities: [...pair0, ...pair1] });
+		const pack = makeTestPack([...pair0, ...pair1]);
 		const result = carryObjectById("obj-0", pack);
 		expect(result).toBe(pair0[0]);
 	});
 });
 
 describe("all selectors on a fully-populated mixed pack", () => {
-	const pack = makePack({
-		entities: [
-			...makeCarryPairEntities(0),
-			...makeCarryPairEntities(1),
-			makeInterestingObject(0),
-			makeInterestingObject(1),
-			makeBoundSpace(0),
-			makeObstacle(0),
-			makeObstacle(1),
-		],
-	});
+	const pack = makeTestPack([
+		...makeCarryPairEntities(0),
+		...makeCarryPairEntities(1),
+		makeInterestingObject(0),
+		makeInterestingObject(1),
+		makeBoundSpace(0),
+		makeObstacle(0),
+		makeObstacle(1),
+	]);
 
 	it("carryPairs returns the 2 pairs", () => {
 		expect(carryPairs(pack).map((p) => p.object.id)).toEqual([

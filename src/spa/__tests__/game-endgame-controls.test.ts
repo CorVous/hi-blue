@@ -7,10 +7,11 @@ import {
 	setActiveSessionId,
 } from "../persistence/session-storage.js";
 import { type SessionSave, showEndgame } from "../views/game-endgame.js";
+import { getEl, getMain, mountIndexPage } from "./fixtures/index-page";
 import { installLocalStorageStub } from "./fixtures/local-storage";
 import {
-	STATIC_CONTENT_PACKS,
-	STATIC_OBJECTIVE_TYPES,
+	holdContentPacks,
+	STATIC_CONTENT_PACK,
 } from "./fixtures/static-content-packs";
 import { STATIC_PERSONAS } from "./fixtures/static-personas";
 import { waitUntilPasses } from "./fixtures/wait-until-passes";
@@ -21,80 +22,41 @@ vi.mock("../../content/content-pack-generator", () => ({
 	generateDualContentPacks,
 }));
 
-vi.stubGlobal("__WORKER_BASE_URL__", "http://localhost:8787");
-
-const ENDGAME_HTML = `
-<main data-view="game">
-  <div id="panels"></div>
-  <form id="composer"></form>
-  <section id="cap-hit" hidden></section>
-  <section id="endgame" hidden>
-    <div id="endgame-subtitle"></div>
-    <div id="endgame-final-round" hidden>
-      <div id="endgame-final-lines"></div>
-    </div>
-    <button type="button" id="endgame-new-daemons-btn">new</button>
-    <button type="button" id="endgame-same-daemons-btn">same</button>
-    <button type="button" id="endgame-continue-btn" hidden>continue</button>
-    <output id="endgame-choice-status"></output>
-    <button type="button" id="download-ais-btn">Download AIs</button>
-    <output id="download-status"></output>
-    <input type="text" id="diagnostics-summary" />
-    <button type="button" id="submit-diagnostics-btn">Submit diagnostics</button>
-    <output id="diagnostics-status"></output>
-  </section>
-  <aside id="persistence-warning" hidden></aside>
-</main>
-`;
-
 const UNSAVED: SessionSave = { sessionId: null, lastSavedAt: null };
 
 function endedGame(): GameState {
-	const pack = STATIC_CONTENT_PACKS[0];
-	if (!pack) throw new Error("test: no static content pack");
 	return {
-		...startGame(STATIC_PERSONAS, pack, { budgetPerAi: 5, rng: () => 0 }),
+		...startGame(STATIC_PERSONAS, STATIC_CONTENT_PACK, {
+			budgetPerAi: 5,
+			rng: () => 0,
+		}),
 		isComplete: true,
 		outcome: "win",
 	};
 }
 
-function button(selector: string): HTMLButtonElement {
-	const el = document.querySelector<HTMLButtonElement>(selector);
-	if (!el) throw new Error(`test: missing ${selector}`);
-	return el;
-}
-
-function root(): HTMLElement {
-	const el = document.querySelector<HTMLElement>("main");
-	if (!el) throw new Error("test: missing main");
-	return el;
-}
-
 function show(state: GameState, save: SessionSave): void {
-	showEndgame(root(), state, save, () => undefined);
+	showEndgame(getMain(), state, save, () => undefined);
 }
 
 function useBothControls(): void {
-	button("#download-ais-btn").click();
-	const summary = document.querySelector<HTMLInputElement>(
-		"#diagnostics-summary",
-	);
-	if (summary) summary.value = "curious";
-	button("#submit-diagnostics-btn").click();
+	getEl<HTMLButtonElement>("#download-ais-btn").click();
+	getEl<HTMLInputElement>("#diagnostics-summary").value = "curious";
+	getEl<HTMLButtonElement>("#submit-diagnostics-btn").click();
 }
 
 function controlsUsed(): { download: boolean; diagnostics: boolean } {
 	return {
-		download: button("#download-ais-btn").disabled,
-		diagnostics: button("#submit-diagnostics-btn").disabled,
+		download: getEl<HTMLButtonElement>("#download-ais-btn").disabled,
+		diagnostics: getEl<HTMLButtonElement>("#submit-diagnostics-btn").disabled,
 	};
 }
 
 describe("showEndgame — download and diagnostics belong to one ended game", () => {
 	beforeEach(() => {
 		installLocalStorageStub();
-		document.body.innerHTML = ENDGAME_HTML;
+		mountIndexPage();
+		getMain().dataset.view = "game";
 		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true }));
 		vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
 		vi.spyOn(URL, "revokeObjectURL").mockReturnValue(undefined);
@@ -154,7 +116,8 @@ describe("showEndgame — download and diagnostics belong to one ended game", ()
 describe("showEndgame — a choice that outlives the endgame screen", () => {
 	beforeEach(() => {
 		installLocalStorageStub();
-		document.body.innerHTML = ENDGAME_HTML;
+		mountIndexPage();
+		getMain().dataset.view = "game";
 		generateDualContentPacks.mockReset();
 	});
 
@@ -164,44 +127,41 @@ describe("showEndgame — a choice that outlives the endgame screen", () => {
 		document.body.innerHTML = "";
 	});
 
-	it("leaves the room another tab continued alone when a stale Continue lands after the endgame was replaced", async () => {
-		const sessionId = "0xCCCC";
+	async function continueWithHeldPacks(sessionId: string) {
 		const game = endedGame();
 		vi.useFakeTimers({ toFake: ["Date"] });
 		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
 		setActiveSessionId(sessionId);
 		const firstSave = saveActiveSession(game, { sessionId });
 		if (!firstSave.ok) throw new Error("test: could not save the ended game");
-		let releasePacks: () => void = () => undefined;
-		generateDualContentPacks.mockReturnValue(
-			new Promise((resolve) => {
-				releasePacks = () =>
-					resolve({
-						packA: STATIC_CONTENT_PACKS[0],
-						packB: STATIC_CONTENT_PACKS[0],
-						objectiveTypes: STATIC_OBJECTIVE_TYPES,
-					});
-			}),
-		);
+		const releasePacks = holdContentPacks(generateDualContentPacks);
 		const releaseEndedGame = vi.fn();
 		showEndgame(
-			root(),
+			getMain(),
 			game,
 			{ sessionId, lastSavedAt: firstSave.lastSavedAt },
 			releaseEndedGame,
 		);
-
-		button("#endgame-continue-btn").click();
+		getEl("#endgame-continue-btn").click();
 		await waitUntilPasses(() =>
 			expect(generateDualContentPacks).toHaveBeenCalled(),
 		);
-		vi.setSystemTime(new Date("2026-01-01T00:01:00.000Z"));
-		const otherTabSave = saveActiveSession(
-			{ ...game, isComplete: false },
-			{ sessionId, createdAt: "2026-01-01T00:00:00.000Z" },
-		);
-		if (!otherTabSave.ok) throw new Error("test: other tab could not save");
-		setHiddenEndgame();
+		const saveFromOtherTab = (ended: GameState): void => {
+			vi.setSystemTime(new Date("2026-01-01T00:01:00.000Z"));
+			const otherTabSave = saveActiveSession(
+				{ ...ended, isComplete: false },
+				{ sessionId, createdAt: "2026-01-01T00:00:00.000Z" },
+			);
+			if (!otherTabSave.ok) throw new Error("test: other tab could not save");
+		};
+		return { game, releasePacks, releaseEndedGame, saveFromOtherTab };
+	}
+
+	it("leaves the room another tab continued alone when a stale Continue lands after the endgame was replaced", async () => {
+		const { game, releasePacks, releaseEndedGame, saveFromOtherTab } =
+			await continueWithHeldPacks("0xCCCC");
+		saveFromOtherTab(game);
+		getEl("#endgame").hidden = true;
 		releasePacks();
 
 		await waitUntilPasses(() =>
@@ -210,53 +170,20 @@ describe("showEndgame — a choice that outlives the endgame screen", () => {
 			).toBe(false),
 		);
 		expect(releaseEndedGame).not.toHaveBeenCalled();
-		expect(root().dataset.view).toBe("game");
+		expect(getMain().dataset.view).toBe("game");
 	});
 
 	it("releases the stale ended game when a refused Continue lands while the sessions picker covers it", async () => {
-		const sessionId = "0xCCCD";
-		const game = endedGame();
-		vi.useFakeTimers({ toFake: ["Date"] });
-		vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
-		setActiveSessionId(sessionId);
-		const firstSave = saveActiveSession(game, { sessionId });
-		if (!firstSave.ok) throw new Error("test: could not save the ended game");
-		let releasePacks: () => void = () => undefined;
-		generateDualContentPacks.mockReturnValue(
-			new Promise((resolve) => {
-				releasePacks = () =>
-					resolve({
-						packA: STATIC_CONTENT_PACKS[0],
-						packB: STATIC_CONTENT_PACKS[0],
-						objectiveTypes: STATIC_OBJECTIVE_TYPES,
-					});
-			}),
-		);
-		const releaseEndedGame = vi.fn();
-		showEndgame(
-			root(),
-			game,
-			{ sessionId, lastSavedAt: firstSave.lastSavedAt },
-			releaseEndedGame,
-		);
-
-		button("#endgame-continue-btn").click();
-		await waitUntilPasses(() =>
-			expect(generateDualContentPacks).toHaveBeenCalled(),
-		);
-		root().dataset.view = "sessions";
-		vi.setSystemTime(new Date("2026-01-01T00:01:00.000Z"));
-		const otherTabSave = saveActiveSession(
-			{ ...game, isComplete: false },
-			{ sessionId, createdAt: "2026-01-01T00:00:00.000Z" },
-		);
-		if (!otherTabSave.ok) throw new Error("test: other tab could not save");
+		const { game, releasePacks, releaseEndedGame, saveFromOtherTab } =
+			await continueWithHeldPacks("0xCCCD");
+		getMain().dataset.view = "sessions";
+		saveFromOtherTab(game);
 		releasePacks();
 
 		await waitUntilPasses(() =>
 			expect(releaseEndedGame).toHaveBeenCalledTimes(1),
 		);
-		expect(root().dataset.view).toBe("sessions");
+		expect(getMain().dataset.view).toBe("sessions");
 	});
 
 	it("gives up on a same-daemons build that never finishes and offers the choices again", async () => {
@@ -264,11 +191,13 @@ describe("showEndgame — a choice that outlives the endgame screen", () => {
 		generateDualContentPacks.mockReturnValue(new Promise(() => undefined));
 		show(endedGame(), UNSAVED);
 
-		button("#endgame-same-daemons-btn").click();
+		getEl<HTMLButtonElement>("#endgame-same-daemons-btn").click();
 		await waitUntilPasses(() =>
 			expect(generateDualContentPacks).toHaveBeenCalled(),
 		);
-		expect(button("#endgame-new-daemons-btn").disabled).toBe(true);
+		expect(getEl<HTMLButtonElement>("#endgame-new-daemons-btn").disabled).toBe(
+			true,
+		);
 		const provider = generateDualContentPacks.mock.calls[0]?.[3] as {
 			signal?: AbortSignal;
 		};
@@ -284,12 +213,7 @@ describe("showEndgame — a choice that outlives the endgame screen", () => {
 			"#endgame-same-daemons-btn",
 			"#endgame-continue-btn",
 		]) {
-			expect(button(selector).disabled).toBe(false);
+			expect(getEl<HTMLButtonElement>(selector).disabled).toBe(false);
 		}
 	});
 });
-
-function setHiddenEndgame(): void {
-	const endgameEl = document.querySelector<HTMLElement>("#endgame");
-	if (endgameEl) endgameEl.hidden = true;
-}

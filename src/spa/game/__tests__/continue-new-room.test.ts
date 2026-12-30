@@ -9,6 +9,7 @@ import {
 import { runRound } from "../round-coordinator";
 import type { GameState } from "../types";
 import { makeSilentProvider, makeTestGame } from "./fixtures/make-game-state";
+import { SILENT_TURN } from "./fixtures/prompt-sections";
 
 const OLD_ANNOUNCEMENT = "The old room hums.";
 const FINAL_ROUND_ANNOUNCEMENT = "[SYSTEM] The weather has changed. Fog.";
@@ -96,7 +97,7 @@ describe("Continue into a new room", () => {
 		expect(oldHello).toBeGreaterThan(0);
 		expect(oldGoodbye).toBeGreaterThan(oldHello);
 		expect(newRoom).toBeGreaterThan(oldGoodbye);
-		expect(texts).not.toContain("You have received no messages.");
+		expect(texts).not.toContain(SILENT_TURN);
 
 		expect(currentState).toContain(`[announcement] ${NEW_ROOM_BROADCAST}`);
 		expect(currentState).not.toContain(OLD_ANNOUNCEMENT);
@@ -106,8 +107,6 @@ describe("Continue into a new room", () => {
 		const ended = await playEndedRoom();
 		const continued = continueLogsInNewRoom(makeTestGame(), ended);
 		const [, greenTexts = []] = await promptTextsInNewRoom(continued);
-		expect(greenTexts[greenTexts.length - 2]).toBe(
-			"You have received no messages.",
-		);
+		expect(greenTexts[greenTexts.length - 2]).toBe(SILENT_TURN);
 	});
 });

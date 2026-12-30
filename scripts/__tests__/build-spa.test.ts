@@ -2,11 +2,9 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(__dirname, "../..");
+const root = path.resolve(import.meta.dirname, "../..");
 const script = path.join(root, "scripts/build-spa.mjs");
 
 describe("build-spa.mjs (one-shot, no --watch)", () => {
@@ -20,13 +18,17 @@ describe("build-spa.mjs (one-shot, no --watch)", () => {
 		fs.rmSync(distDir, { recursive: true, force: true });
 	});
 
-	it("exits with code 0 and emits content-hashed assets referenced from index.html", () => {
-		const result = spawnSync("node", [script], {
+	function build(extraEnv: Record<string, string> = {}) {
+		return spawnSync("node", [script], {
 			cwd: root,
 			encoding: "utf-8",
 			timeout: 30_000,
-			env: { ...process.env, SPA_DIST_DIR: distDir },
+			env: { ...process.env, SPA_DIST_DIR: distDir, ...extraEnv },
 		});
+	}
+
+	it("exits with code 0 and emits content-hashed assets referenced from index.html", () => {
+		const result = build();
 
 		expect(result.status).toBe(0);
 		expect(
@@ -46,12 +48,7 @@ describe("build-spa.mjs (one-shot, no --watch)", () => {
 	});
 
 	it("falls back to the local worker URL when WORKER_BASE_URL is empty", () => {
-		const result = spawnSync("node", [script], {
-			cwd: root,
-			encoding: "utf-8",
-			timeout: 30_000,
-			env: { ...process.env, WORKER_BASE_URL: "", SPA_DIST_DIR: distDir },
-		});
+		const result = build({ WORKER_BASE_URL: "" });
 
 		expect(result.status).toBe(0);
 		expect(result.stdout).toContain("WORKER_BASE_URL=http://localhost:8787 ");

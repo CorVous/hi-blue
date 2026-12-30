@@ -1,4 +1,4 @@
-import { topInfoStatus } from "../bbs-chrome.js";
+import { paintBanner } from "../bbs-chrome.js";
 import { isDevHost } from "../dev-host.js";
 import {
 	type DaemonFooterPipState,
@@ -47,7 +47,7 @@ import type {
 	ConversationEntry,
 	GameState,
 } from "../game/types";
-import { CapHitError, upstreamMessageOf } from "../llm-client.js";
+import { CapHitError } from "../llm-client.js";
 import {
 	type ActiveSessionToken,
 	captureActiveSession,
@@ -64,29 +64,28 @@ import {
 	saveActiveSession,
 } from "../persistence/session-storage.js";
 import { type RenderOpts, renderApp } from "../render-app.js";
-import { trySetCaret } from "./dom.js";
+import { findPanel, setCssVariable, setOutput, trySetCaret } from "./dom.js";
 import {
 	enterBootstrapLoading,
 	NEW_GAME_EPOCH,
 } from "./game-bootstrap-flow.js";
 import {
+	activeSessionLabel,
 	animateSpinners,
 	appendPanelSpinners,
 	hidePersistenceWarning,
-	paintBannerOnce,
+	paintGameTopInfo,
 	paintPersonaPanels,
-	paintTopInfo,
-	revealGameRouteChrome,
 	showPersistenceWarning,
-	UNKNOWN_SESSION_ID,
 } from "./game-chrome.js";
 import {
 	endedSessionSaveOnScreen,
 	type SessionSave,
 	showEndgame,
 } from "./game-endgame.js";
+import { setCapHitHidden, showRouteScreen } from "./route-screens.js";
+import { withUpstreamMessage } from "./status-text.js";
 import {
-	appendMentionAwareText,
 	type MessageEntry,
 	PLAYER_ID,
 	transcriptMessageLine,
@@ -106,10 +105,6 @@ type PersonaLookups = Pick<
 	ComposerInput,
 	"personaNamesToId" | "personaColors" | "personaDisplayNames"
 >;
-
-type MessageEvent = Extract<SseEvent, { type: "message" }>;
-
-type UnloadableSession = Exclude<LoadResult, { kind: "ok" }>;
 
 interface DevHooks {
 	showPendingBootstrap(root: HTMLElement, pending: PendingBootstrap): void;
@@ -133,12 +128,10 @@ interface GameViewContext {
 	form: HTMLFormElement;
 	promptInput: HTMLInputElement;
 	sendBtn: HTMLButtonElement;
-	capHitEl: HTMLElement | null;
-	persistenceWarningEl: HTMLElement | null;
 	mentionOverlay: HTMLElement | null;
 	promptTargetEl: HTMLElement | null;
 	searchParams: URLSearchParams;
-	enableReasoning: boolean;
+	disableReasoning: boolean;
 	sessionLabel: string;
 	dev: DevHooks;
 	personaLookups: PersonaLookups | null;
@@ -162,10 +155,6 @@ interface SubmittedDraft {
 	playerLine: HTMLElement | null;
 }
 
-interface RoundOutcome {
-	gameEnded: boolean;
-}
-
 interface CachedSession {
 	session: GameSession;
 	token: ActiveSessionToken;
@@ -185,8 +174,9 @@ export function renderGame(
 ): Promise<void> {
 	const ctx = enterGameViewContext(root, opts);
 	if (!ctx) return Promise.resolve();
-	hidePersistenceWarning(ctx.persistenceWarningEl);
-	dropSessionIfActivePointerMoved();
+	hidePersistenceWarning(ctx.doc);
+	const activePointerMoved = cached !== null && !cached.token.stillActive();
+	if (activePointerMoved) releaseSession();
 	if (!cached) {
 		const detour = enterWithoutCachedSession(ctx);
 		if (detour) return detour;
@@ -201,8 +191,7 @@ export function applyTestAffordances(
 ): GameSession {
 	if (!isDevHost()) return gameSession;
 
-	const wantsImmediateWin = searchParams.get("winImmediately") === "1";
-	if (!wantsImmediateWin) return gameSession;
+	if (searchParams.get("winImmediately") !== "1") return gameSession;
 
 	const originalSubmit = gameSession.submitMessage.bind(gameSession);
 	gameSession.submitMessage = async (...args) => {
@@ -257,27 +246,17 @@ function createGameViewContext(
 		form,
 		promptInput,
 		sendBtn,
-		capHitEl: doc.querySelector<HTMLElement>("#cap-hit"),
-		persistenceWarningEl: doc.querySelector<HTMLElement>(
-			"#persistence-warning",
-		),
 		mentionOverlay: doc.querySelector<HTMLElement>("#prompt-overlay"),
 		promptTargetEl: doc.querySelector<HTMLElement>(".prompt-target"),
 		searchParams,
-		enableReasoning: !(isDevHost() && searchParams.get("think") === "0"),
-		sessionLabel: getActiveSessionId() ?? UNKNOWN_SESSION_ID,
+		disableReasoning: isDevHost() && searchParams.get("think") === "0",
+		sessionLabel: activeSessionLabel(),
 		dev: __DEV__ ? inspectorDevHooks(doc) : NOOP_DEV_HOOKS,
 		personaLookups: null,
 		lockouts: new Map(),
 		roundInFlight: false,
 		connectionUnstable: false,
 	};
-}
-
-function dropSessionIfActivePointerMoved(): void {
-	const activePointerMoved = cached !== null && !cached.token.stillActive();
-	if (!activePointerMoved) return;
-	releaseSession();
 }
 
 function releaseSession(): void {
@@ -353,10 +332,6 @@ function updateDaemonFooterOnLifecycle(
 	if (event.phase === "errored") recordDaemonError(event.daemonId, event.error);
 }
 
-function findPanel(doc: Document, aiId: AiId): HTMLElement | null {
-	return doc.querySelector<HTMLElement>(`.ai-panel[data-ai="${aiId}"]`);
-}
-
 function enterWithoutCachedSession(ctx: GameViewContext): Promise<void> | null {
 	const pendingBootstrap = getPendingBootstrap();
 	if (pendingBootstrap) {
@@ -372,12 +347,11 @@ function enterWithoutCachedSession(ctx: GameViewContext): Promise<void> | null {
 	}
 
 	if (!isLocalStorageAvailable()) {
-		showPersistenceWarning(ctx.persistenceWarningEl, "unavailable");
+		showPersistenceWarning(ctx.doc, "unavailable");
 		return null;
 	}
 
-	const noActiveSessionPointer = getActiveSessionId() === null;
-	if (noActiveSessionPointer) {
+	if (getActiveSessionId() === null) {
 		renderApp(ctx.root);
 		return Promise.resolve();
 	}
@@ -428,7 +402,7 @@ function restoreActiveSession(ctx: GameViewContext): Promise<void> | null {
 
 function redirectUnloadableSession(
 	root: HTMLElement,
-	loadResult: UnloadableSession,
+	loadResult: Exclude<LoadResult, { kind: "ok" }>,
 ): void {
 	if (loadResult.kind === "version-mismatch") {
 		deactivateActiveSession();
@@ -481,39 +455,24 @@ function repaintRestoredTranscripts(
 
 function mountSessionView(ctx: GameViewContext): void {
 	const { doc } = ctx;
-	if (cached !== null) cached.session = adoptSession(ctx, cached.session);
-
-	revealGameRouteChrome(doc);
+	showRouteScreen(doc, "game");
+	paintBanner(doc);
 	ctx.promptInput.disabled = false;
+	if (!cached) return;
 
-	if (cached !== null) {
-		const state = cached.session.getState();
-		paintSessionPanels(doc, state);
-		paintHandlesPlaceholder(ctx.promptInput, state.personas);
-	}
-
+	const { session } = cached;
+	const state = session.getState();
+	applyTestAffordances(session, ctx.searchParams);
+	readPersonasAndLockouts(ctx, state);
+	paintSessionPanels(doc, state);
+	paintHandlesPlaceholder(ctx.promptInput, state.personas);
 	refreshComposerState(ctx);
-	paintBannerOnce(doc);
 	refreshTopInfo(ctx);
-
-	if (cached === null) return;
-	ctx.dev.showSession(ctx.root, cached.session);
-
-	const restoredState = cached.session.getState();
-	if (restoredState.isComplete) {
-		enterEndgame(ctx, restoredState, {
-			sessionId: cached.token.id,
-			lastSavedAt: cached.lastSavedAt,
-		});
-	}
+	ctx.dev.showSession(ctx.root, session);
+	if (state.isComplete) enterEndgame(ctx, state, saveOf(cached));
 }
 
-function adoptSession(
-	ctx: GameViewContext,
-	gameSession: GameSession,
-): GameSession {
-	const adopted = applyTestAffordances(gameSession, ctx.searchParams);
-	const state = adopted.getState();
+function readPersonasAndLockouts(ctx: GameViewContext, state: GameState): void {
 	ctx.personaLookups = {
 		personaNamesToId: buildPersonaNameMap(state.personas),
 		personaColors: buildPersonaColorMap(state.personas),
@@ -522,7 +481,6 @@ function adoptSession(
 	for (const aiId of Object.keys(state.personas)) {
 		ctx.lockouts.set(aiId, isPlayerChatLockedOut(state, aiId));
 	}
-	return adopted;
 }
 
 function paintSessionPanels(doc: Document, state: GameState): void {
@@ -555,18 +513,14 @@ function paintHandlesPlaceholder(
 
 function refreshTopInfo(ctx: GameViewContext): void {
 	if (!cached) return;
-	const { doc } = ctx;
-	const hasDesktopTopInfo =
-		doc.querySelector("#topinfo-left") && doc.querySelector("#topinfo-right");
-	if (!hasDesktopTopInfo) return;
-	paintTopInfo(
-		doc,
+	paintGameTopInfo(
+		ctx.doc,
 		{
 			sessionId: ctx.sessionLabel,
 			epoch: cached.epoch,
 			turn: cached.session.getState().round,
 		},
-		topInfoStatus(ctx.connectionUnstable ? "unstable" : "stable"),
+		ctx.connectionUnstable ? "unstable" : "stable",
 	);
 }
 
@@ -598,19 +552,12 @@ function wireCrossTabReload(win: Window | null): void {
 	});
 }
 
-function saveOnScreen(ctx: GameViewContext): SessionSave | null {
-	if (cached !== null) {
-		return { sessionId: cached.token.id, lastSavedAt: cached.lastSavedAt };
-	}
-	return endedSessionSaveOnScreen(ctx.root);
+function saveOf({ token, lastSavedAt }: CachedSession): SessionSave {
+	return { sessionId: token.id, lastSavedAt };
 }
 
-function cachedSessionChangedElsewhere(ctx: GameViewContext): boolean {
-	if (cached === null) return false;
-	return saveChangedElsewhere(ctx, {
-		sessionId: cached.token.id,
-		lastSavedAt: cached.lastSavedAt,
-	});
+function saveOnScreen(ctx: GameViewContext): SessionSave | null {
+	return cached === null ? endedSessionSaveOnScreen(ctx.root) : saveOf(cached);
 }
 
 function saveChangedElsewhere(
@@ -629,13 +576,7 @@ function reloadChangedSession(
 ): void {
 	releaseSession();
 	void renderGame(ctx.root, ctx.opts);
-	if (warn) showPersistenceWarning(ctx.persistenceWarningEl, "stale");
-}
-
-function saveExpectation(lastSavedAt: string | null): {
-	expectedLastSavedAt?: string;
-} {
-	return lastSavedAt === null ? {} : { expectedLastSavedAt: lastSavedAt };
+	if (warn) showPersistenceWarning(ctx.doc, "stale");
 }
 
 function syncOverlayScroll(ctx: GameViewContext): void {
@@ -660,12 +601,9 @@ function refreshComposerState(ctx: GameViewContext): void {
 	if (!lookups) return;
 	const state = deriveComposerStateFor(ctx, lookups);
 	ctx.sendBtn.disabled = !state.sendEnabled || ctx.roundInFlight;
-	setPanelColor(ctx.promptInput, state.borderColor);
+	setCssVariable(ctx.promptInput, "--panel-color", state.borderColor);
 	paintPanelAddressingAndLockouts(ctx.doc, lookups.personaColors.keys(), state);
-	setOutput(
-		ctx.doc.querySelector<HTMLOutputElement>("#lockout-error"),
-		state.lockoutError,
-	);
+	setOutput(ctx.doc, "#lockout-error", state.lockoutError);
 	rebuildMentionOverlay(
 		ctx.mentionOverlay,
 		ctx.promptInput.value,
@@ -673,14 +611,6 @@ function refreshComposerState(ctx: GameViewContext): void {
 	);
 	syncOverlayScroll(ctx);
 	refreshPromptTarget(ctx.promptTargetEl, state.addressee);
-}
-
-function setPanelColor(el: HTMLElement, color: string | null): void {
-	if (color != null) {
-		el.style.setProperty("--panel-color", color);
-	} else {
-		el.style.removeProperty("--panel-color");
-	}
 }
 
 function paintPanelAddressingAndLockouts(
@@ -699,37 +629,25 @@ function paintPanelAddressingAndLockouts(
 	}
 }
 
-function setOutput(el: HTMLOutputElement | null, text: string | null): void {
-	if (!el) return;
-	el.textContent = text ?? "";
-	el.hidden = text === null;
-}
-
 function rebuildMentionOverlay(
 	overlay: HTMLElement | null,
 	text: string,
 	highlight: ComposerState["mentionHighlight"],
 ): void {
 	if (!overlay) return;
-	const doc = overlay.ownerDocument;
-	while (overlay.firstChild) overlay.removeChild(overlay.firstChild);
 	if (!highlight) {
-		overlay.appendChild(doc.createTextNode(text));
+		overlay.replaceChildren(text);
 		return;
 	}
 	const { start, end, color } = highlight;
-	if (start > 0) {
-		overlay.appendChild(doc.createTextNode(text.slice(0, start)));
-	}
-	const span = doc.createElement("span");
+	const span = overlay.ownerDocument.createElement("span");
 	span.className = "mention-highlight";
 	span.style.setProperty("--panel-color", color);
 	span.style.color = color;
-	span.appendChild(doc.createTextNode(text.slice(start, end)));
-	overlay.appendChild(span);
-	if (end < text.length) {
-		overlay.appendChild(doc.createTextNode(text.slice(end)));
-	}
+	span.textContent = text.slice(start, end);
+	overlay.replaceChildren(
+		...[text.slice(0, start), span, text.slice(end)].filter((n) => n !== ""),
+	);
 }
 
 function refreshPromptTarget(
@@ -737,20 +655,13 @@ function refreshPromptTarget(
 	addressee: AiId | null,
 ): void {
 	if (!promptTargetEl) return;
-	if (addressee == null) {
-		promptTargetEl.textContent = UNSET_PROMPT_TARGET;
-		promptTargetEl.classList.remove("is-set");
-		promptTargetEl.style.removeProperty("--target-color");
-		return;
-	}
-	const persona = currentPersonas()[addressee];
-	promptTargetEl.textContent = `/*${persona?.name ?? addressee}`;
-	promptTargetEl.classList.add("is-set");
-	if (persona?.color) {
-		promptTargetEl.style.setProperty("--target-color", persona.color);
-	} else {
-		promptTargetEl.style.removeProperty("--target-color");
-	}
+	const persona = addressee === null ? undefined : currentPersonas()[addressee];
+	promptTargetEl.textContent =
+		addressee === null
+			? UNSET_PROMPT_TARGET
+			: `/*${persona?.name ?? addressee}`;
+	promptTargetEl.classList.toggle("is-set", addressee !== null);
+	setCssVariable(promptTargetEl, "--target-color", persona?.color);
 }
 
 function addressPanel(ctx: GameViewContext, panel: HTMLElement): void {
@@ -776,28 +687,19 @@ function scrollTranscriptToBottom(transcriptEl: HTMLElement | null): void {
 	if (scrollContainer) scrollContainer.scrollTop = scrollContainer.scrollHeight;
 }
 
-function getTranscriptEl(doc: Document, aiId: AiId): HTMLElement | null {
-	return doc.querySelector<HTMLElement>(`[data-transcript="${aiId}"]`);
-}
-
-function openMsgLine(transcript: HTMLElement): HTMLElement {
-	const div = transcript.ownerDocument.createElement("div");
-	div.className = "msg-line";
-	transcript.appendChild(div);
-	return div;
-}
-
-function appendTranscriptLine(
+function appendMessageLine(
 	doc: Document,
 	aiId: AiId,
-	text: string,
-	nonMentionClass?: string,
+	message: Pick<MessageEntry, "from" | "content">,
+	personas: Record<AiId, AiPersona>,
 ): HTMLElement | null {
-	const el = getTranscriptEl(doc, aiId);
-	if (!el) return null;
-	const line = openMsgLine(el);
-	appendMentionAwareText(line, text, currentPersonas(), nonMentionClass);
-	scrollTranscriptToBottom(el);
+	const transcript = doc.querySelector<HTMLElement>(
+		`[data-transcript="${aiId}"]`,
+	);
+	if (!transcript) return null;
+	const line = transcriptMessageLine(doc, message, aiId, personas);
+	transcript.appendChild(line);
+	scrollTranscriptToBottom(transcript);
 	return line;
 }
 
@@ -819,24 +721,19 @@ function setChatLockout(
 async function submitRound(ctx: GameViewContext, evt: Event): Promise<void> {
 	evt.preventDefault();
 	if (ctx.roundInFlight) return;
-	const owner = cached === null ? null : { ...cached };
+	const owner = cached;
 	if (!owner || !ctx.personaLookups) return;
 
 	const draft = readSendableDraft(ctx, ctx.personaLookups);
 	if (!draft) return;
 
-	const submitted = beginRound(ctx, owner.session, draft);
-
-	const aiIds = Object.keys(owner.session.getState().personas);
-	const spinners = startRoundSpinners(ctx.doc, aiIds);
-	const initiativeOrder = fisherYatesShuffledCopy(aiIds);
-	const outcome: RoundOutcome = { gameEnded: false };
+	const { personas } = owner.session.getState();
+	const submitted = beginRound(ctx, personas, draft);
+	const spinners = startRoundSpinners(ctx.doc, Object.keys(personas));
+	let gameEnded = false;
 
 	try {
-		await playRound(ctx, owner, draft, initiativeOrder, {
-			spinners,
-			outcome,
-		});
+		gameEnded = await playRound(ctx, owner, draft, spinners);
 	} catch (err) {
 		if (!playerLeftRoundSession(owner)) {
 			reportRoundFailure(ctx, err);
@@ -844,14 +741,13 @@ async function submitRound(ctx: GameViewContext, evt: Event): Promise<void> {
 		}
 	} finally {
 		spinners.stripAll();
-		ctx.roundInFlight = false;
-		setRoundInFlightMarker(ctx.doc, false);
-		if (!outcome.gameEnded) {
+		setRoundInFlight(ctx, false);
+		if (!gameEnded) {
 			refreshComposerState(ctx);
 			refreshTopInfo(ctx);
-		}
-		if (!outcome.gameEnded && cachedSessionChangedElsewhere(ctx)) {
-			reloadChangedSession(ctx, { warn: true });
+			if (cached && saveChangedElsewhere(ctx, saveOf(cached))) {
+				reloadChangedSession(ctx, { warn: true });
+			}
 		}
 	}
 }
@@ -894,156 +790,117 @@ function stripLeadingMention(
 
 function beginRound(
 	ctx: GameViewContext,
-	activeSession: GameSession,
-	draft: RoundDraft,
+	personas: Record<AiId, AiPersona>,
+	{ addressee, message }: RoundDraft,
 ): SubmittedDraft {
 	const { doc, promptInput } = ctx;
-	ctx.roundInFlight = true;
-	ctx.sendBtn.disabled = true;
-	setRoundInFlightMarker(doc, true);
-
-	setOutput(roundErrorEl(doc), null);
+	setRoundInFlight(ctx, true);
+	setOutput(doc, "#round-error", null);
 	ctx.connectionUnstable = false;
 
-	const addressedNameNow =
-		activeSession.getState().personas[draft.addressee]?.name ?? draft.addressee;
-	const addresseePrefix = `*${addressedNameNow} `;
-	promptInput.value = addresseePrefix;
-	promptInput.setSelectionRange(addresseePrefix.length, addresseePrefix.length);
+	const promptPrefix = `*${personas[addressee]?.name ?? addressee} `;
+	promptInput.value = promptPrefix;
+	promptInput.setSelectionRange(promptPrefix.length, promptPrefix.length);
 	promptInput.focus();
 	refreshComposerState(ctx);
 
-	const playerLine = appendTranscriptLine(
+	const playerLine = appendMessageLine(
 		doc,
-		draft.addressee,
-		`> ${draft.message}\n`,
-		"msg-you",
+		addressee,
+		{ from: PLAYER_ID, content: message },
+		personas,
 	);
-	return { promptPrefix: addresseePrefix, playerLine };
+	return { promptPrefix, playerLine };
 }
 
-function setRoundInFlightMarker(doc: Document, inFlight: boolean): void {
-	const stageEl = doc.querySelector<HTMLElement>("#stage");
+function setRoundInFlight(ctx: GameViewContext, inFlight: boolean): void {
+	ctx.roundInFlight = inFlight;
+	const stageEl = ctx.doc.querySelector("#stage");
 	if (inFlight) stageEl?.setAttribute("data-round-in-flight", "true");
 	else stageEl?.removeAttribute("data-round-in-flight");
-}
-
-function roundErrorEl(doc: Document): HTMLOutputElement | null {
-	return doc.querySelector<HTMLOutputElement>("#round-error");
-}
-
-function roundErrorText(err: unknown): string {
-	const upstreamMessage = upstreamMessageOf(err);
-	return upstreamMessage === null
-		? "the daemons stuttered — try again"
-		: `the daemons stuttered (${upstreamMessage}) — try again`;
 }
 
 function startRoundSpinners(
 	doc: Document,
 	aiIds: readonly AiId[],
 ): RoundSpinners {
-	const spinners = new Map<
-		AiId,
-		{ els: HTMLElement[]; intervalId: ReturnType<typeof setInterval> }
-	>();
+	const stripByAi = new Map<AiId, () => void>();
 	for (const aiId of aiIds) {
 		const panel = findPanel(doc, aiId);
 		if (!panel) continue;
-		const els = appendPanelSpinners(panel);
-		if (els.length === 0) continue;
-		spinners.set(aiId, { els, intervalId: animateSpinners(() => els) });
+		const spinnerEls = appendPanelSpinners(panel);
+		const intervalId = animateSpinners(() => spinnerEls);
+		stripByAi.set(aiId, () => {
+			clearInterval(intervalId);
+			for (const el of spinnerEls) el.remove();
+		});
 	}
-	const strip = (aiId: AiId): void => {
-		const s = spinners.get(aiId);
-		if (!s) return;
-		clearInterval(s.intervalId);
-		for (const el of s.els) {
-			if (el.parentNode) el.remove();
-		}
-		spinners.delete(aiId);
-	};
 	return {
-		strip,
+		strip: (aiId) => stripByAi.get(aiId)?.(),
 		stripAll: () => {
-			for (const aiId of [...spinners.keys()]) strip(aiId);
+			for (const strip of stripByAi.values()) strip();
 		},
 	};
 }
 
 function playerLeftRoundSession(owner: CachedSession): boolean {
-	return cached?.session !== owner.session || !owner.token.stillActive();
+	return cached !== owner || !owner.token.stillActive();
 }
 
 async function playRound(
 	ctx: GameViewContext,
 	owner: CachedSession,
-	draft: RoundDraft,
-	initiativeOrder: AiId[],
-	{ spinners, outcome }: { spinners: RoundSpinners; outcome: RoundOutcome },
-): Promise<void> {
-	const rawProvider = new BrowserLLMProvider({
-		disableReasoning: !ctx.enableReasoning,
-	});
-	const provider = ctx.dev.recordingProvider(rawProvider, owner.session);
+	{ addressee, message }: RoundDraft,
+	spinners: RoundSpinners,
+): Promise<boolean> {
+	const provider = ctx.dev.recordingProvider(
+		new BrowserLLMProvider({ disableReasoning: ctx.disableReasoning }),
+		owner.session,
+	);
+	const initiativeOrder = fisherYatesShuffledCopy(
+		Object.keys(owner.session.getState().personas),
+	);
 	const { result, nextState } = await owner.session.submitMessage(
-		draft.addressee,
-		draft.message,
+		addressee,
+		message,
 		provider,
 		initiativeOrder,
 		undefined,
-		(aiId) => spinners.strip(aiId),
+		spinners.strip,
 		ctx.dev.lifecycleListener,
 	);
 
 	if (playerLeftRoundSession(owner)) {
 		saveRoundLeftBehind(ctx, owner, nextState);
-		return;
+		return false;
 	}
 
-	const saveResult = saveActiveSession(nextState, {
-		sessionId: owner.token.id,
-		...saveExpectation(owner.lastSavedAt),
-	});
+	const saveResult = saveRound(owner, nextState);
 	if (!saveResult.ok && saveResult.reason === "stale") {
 		reloadChangedSession(ctx, { warn: true });
-		return;
+		return false;
 	}
-	if (saveResult.lastSavedAt !== undefined && cached) {
-		cached.lastSavedAt = saveResult.lastSavedAt;
+	owner.lastSavedAt = saveResult.lastSavedAt ?? owner.lastSavedAt;
+
+	const { personas } = nextState;
+	for (const event of encodeRoundResult(result, nextState, personas)) {
+		applyRoundEvent(ctx, event, personas);
 	}
+	ctx.dev.refreshAfterRound(ctx.doc, owner.session, Object.keys(personas));
+	if (!saveResult.ok) showPersistenceWarning(ctx.doc, saveResult.reason);
 
-	for (const event of encodeRoundResult(
-		result,
-		nextState,
-		nextState.personas,
-	)) {
-		applyRoundEvent(ctx, event, nextState, outcome);
-	}
-
-	if (cached) {
-		ctx.dev.refreshAfterRound(
-			ctx.doc,
-			cached.session,
-			Object.keys(nextState.personas),
-		);
-	}
-
-	warnIfSaveFailed(ctx, saveResult);
-
-	if (outcome.gameEnded) {
+	if (result.gameEnded) {
 		refreshTopInfo(ctx);
-		enterEndgame(ctx, nextState, {
-			sessionId: owner.token.id,
-			lastSavedAt: saveResult.lastSavedAt ?? owner.lastSavedAt,
-		});
+		enterEndgame(ctx, nextState, saveOf(owner));
 	}
+	return result.gameEnded;
 }
 
-function warnIfSaveFailed(ctx: GameViewContext, saveResult: SaveResult): void {
-	if (!saveResult.ok) {
-		showPersistenceWarning(ctx.persistenceWarningEl, saveResult.reason);
-	}
+function saveRound(owner: CachedSession, nextState: GameState): SaveResult {
+	return saveActiveSession(nextState, {
+		sessionId: owner.token.id,
+		expectedLastSavedAt: owner.lastSavedAt,
+	});
 }
 
 function saveRoundLeftBehind(
@@ -1054,12 +911,7 @@ function saveRoundLeftBehind(
 	const roundSessionId = owner.token.id;
 	const roundSessionStillExists =
 		roundSessionId !== null && listSessions().includes(roundSessionId);
-	if (roundSessionStillExists) {
-		saveActiveSession(nextState, {
-			sessionId: roundSessionId,
-			...saveExpectation(owner.lastSavedAt),
-		});
-	}
+	if (roundSessionStillExists) saveRound(owner, nextState);
 	const cachedSessionIsRoundSession = cached?.token.id === roundSessionId;
 	if (!cachedSessionIsRoundSession) return;
 	releaseSession();
@@ -1073,17 +925,20 @@ function saveRoundLeftBehind(
 function applyRoundEvent(
 	ctx: GameViewContext,
 	event: SseEvent,
-	nextState: GameState,
-	outcome: RoundOutcome,
+	personas: Record<AiId, AiPersona>,
 ): void {
 	switch (event.type) {
 		case "ai_start":
 		case "ai_end":
 		case "action_log":
+		case "game_ended":
 			break;
-		case "message":
-			paintDaemonMessage(ctx.doc, event, nextState);
+		case "message": {
+			const playerLineAlreadyPaintedAtSubmit = event.from === PLAYER_ID;
+			if (playerLineAlreadyPaintedAtSubmit || event.to !== PLAYER_ID) break;
+			appendMessageLine(ctx.doc, event.from, event, personas);
 			break;
+		}
 		case "budget":
 			updateBudget(ctx.doc, event.aiId, event.remaining);
 			break;
@@ -1093,37 +948,20 @@ function applyRoundEvent(
 		case "chat_lockout_resolved":
 			setChatLockout(ctx, event.aiId, false);
 			break;
-		case "game_ended":
-			outcome.gameEnded = true;
-			break;
 	}
-}
-
-function paintDaemonMessage(
-	doc: Document,
-	event: MessageEvent,
-	nextState: GameState,
-): void {
-	const playerLineAlreadyPaintedAtSubmit = event.from === PLAYER_ID;
-	if (playerLineAlreadyPaintedAtSubmit) return;
-	const isDaemonToPlayer = event.to === PLAYER_ID;
-	if (!isDaemonToPlayer) return;
-	const daemonId = event.from as AiId;
-	const transcript = getTranscriptEl(doc, daemonId);
-	if (!transcript) return;
-	transcript.appendChild(
-		transcriptMessageLine(doc, event, daemonId, nextState.personas),
-	);
-	scrollTranscriptToBottom(transcript);
 }
 
 function reportRoundFailure(ctx: GameViewContext, err: unknown): void {
-	if (err instanceof CapHitError && ctx.capHitEl) {
-		ctx.capHitEl.removeAttribute("hidden");
+	if (err instanceof CapHitError) {
+		setCapHitHidden(ctx.doc, false);
 		return;
 	}
 	ctx.connectionUnstable = true;
-	setOutput(roundErrorEl(ctx.doc), roundErrorText(err));
+	setOutput(
+		ctx.doc,
+		"#round-error",
+		`${withUpstreamMessage("the daemons stuttered", err)} — try again`,
+	);
 }
 
 function enterEndgame(
@@ -1133,8 +971,6 @@ function enterEndgame(
 ): void {
 	ctx.sendBtn.disabled = true;
 	ctx.promptInput.disabled = true;
-
 	releaseSession();
-
 	showEndgame(ctx.root, endedState, endedSave, releaseSession);
 }

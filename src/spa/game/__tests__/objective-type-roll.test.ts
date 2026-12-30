@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { rollObjectiveTypes } from "../objective-type-roll.js";
+import { mulberry32 } from "../spike-seed.js";
 import { OBJECTIVE_TYPES } from "../types.js";
 
 describe("rollObjectiveTypes", () => {
@@ -25,18 +26,8 @@ describe("rollObjectiveTypes", () => {
 	});
 
 	it("determinism: same seeded sequence gives same result", () => {
-		function makeRng(seed: number) {
-			let s = seed >>> 0;
-			return () => {
-				s += 0x6d2b79f5;
-				let t = s;
-				t = Math.imul(t ^ (t >>> 15), t | 1);
-				t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-				return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-			};
-		}
-		const r1 = rollObjectiveTypes(makeRng(42), 5);
-		const r2 = rollObjectiveTypes(makeRng(42), 5);
+		const r1 = rollObjectiveTypes(mulberry32(42), 5);
+		const r2 = rollObjectiveTypes(mulberry32(42), 5);
 		expect(r1).toEqual(r2);
 	});
 

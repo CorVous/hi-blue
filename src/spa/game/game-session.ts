@@ -1,7 +1,7 @@
 import { startGame } from "./engine";
 import type { DiskEntityState } from "./prompt-builder";
 import { runRound } from "./round-coordinator";
-import type { RoundLLMProvider } from "./round-llm-provider";
+import type { LifecyclePhase, RoundLLMProvider } from "./round-llm-provider";
 import type {
 	AiId,
 	AiPersona,
@@ -12,7 +12,7 @@ import type {
 	ToolRoundtripMessage,
 } from "./types";
 
-export interface SubmitMessageResult {
+interface SubmitMessageResult {
 	result: RoundResult;
 	nextState: GameState;
 }
@@ -64,33 +64,23 @@ export class GameSession {
 		initiative?: AiId[],
 		onAiDelta?: (aiId: AiId, text: string) => void,
 		onAiTurnComplete?: (aiId: AiId) => void,
-		onLifecycle?: (
-			event: import("./round-llm-provider.js").LifecyclePhase,
-		) => void,
+		onLifecycle?: (event: LifecyclePhase) => void,
 	): Promise<SubmitMessageResult> {
-		const {
-			nextState,
-			result,
-			toolRoundtrip: newToolRoundtrip,
-			diskSnapshots: newDiskSnapshots,
-			diskEntities: newDiskEntities,
-		} = await runRound(this.state, addressedAi, message, provider, {
-			initiative,
-			priorToolRoundtrip: this.priorToolRoundtrip,
-			onAiDelta,
-			priorDiskSnapshots: this.priorDiskSnapshots,
-			onAiTurnComplete,
-			onLifecycle,
-			priorDiskEntities: this.priorDiskEntities,
-		});
+		const { nextState, result, toolRoundtrip, diskSnapshots, diskEntities } =
+			await runRound(this.state, addressedAi, message, provider, {
+				initiative,
+				priorToolRoundtrip: this.priorToolRoundtrip,
+				onAiDelta,
+				priorDiskSnapshots: this.priorDiskSnapshots,
+				onAiTurnComplete,
+				onLifecycle,
+				priorDiskEntities: this.priorDiskEntities,
+			});
 
 		this.state = nextState;
-		this.priorToolRoundtrip = { ...newToolRoundtrip };
-		this.priorDiskSnapshots = {
-			...this.priorDiskSnapshots,
-			...newDiskSnapshots,
-		};
-		this.priorDiskEntities = { ...this.priorDiskEntities, ...newDiskEntities };
+		this.priorToolRoundtrip = { ...toolRoundtrip };
+		this.priorDiskSnapshots = { ...this.priorDiskSnapshots, ...diskSnapshots };
+		this.priorDiskEntities = { ...this.priorDiskEntities, ...diskEntities };
 
 		return { result, nextState };
 	}

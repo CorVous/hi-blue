@@ -63,7 +63,7 @@ turn with an SSE stream holding one `message` tool call to `blue` that
 carries the joined words, then a usage chunk. The SPA paints each daemon
 message whole, with no client-side pacing, so the stub does **not** need to
 throttle delivery. `docs/design/e2e.md` ("Helpers") has the details and the
-other stubs (`stubNewGameLLM`, `toolCallSseBody`).
+other stubs.
 
 `stubChatCompletions` only intercepts requests the SPA itself fires. If a spec
 needs lower-level control, use `page.evaluate(() => fetch(...))` so the fetch

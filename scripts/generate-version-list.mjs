@@ -1,48 +1,39 @@
 import { execSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { DIST_DIR, REPO_ROOT } from "./paths.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(__dirname, "..");
+function run(command) {
+	return execSync(command, { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+}
 
-async function generateVersionList() {
-	try {
-		const tagsHighestFirst = execSync("git tag --list 'v*' | sort -V | tac", {
-			cwd: root,
-			encoding: "utf8",
-		}).trim();
+function describeRelease(tag) {
+	const commitDate = new Date(run(`git log -1 --format=%ci "${tag}"`));
+	return {
+		version: tag.slice("v".length),
+		releasedOn: commitDate.toLocaleDateString("en-US", {
+			year: "numeric",
+			month: "short",
+			day: "numeric",
+		}),
+		isBeta: tag.includes("-beta"),
+	};
+}
 
-		const tags = tagsHighestFirst ? tagsHighestFirst.split("\n") : [];
+function releasesHighestFirst() {
+	const tags = run("git tag --list 'v*' | sort -V | tac");
+	if (!tags) return [];
+	return tags.split("\n").flatMap((tag) => {
+		try {
+			return [describeRelease(tag)];
+		} catch {
+			return [];
+		}
+	});
+}
 
-		const versions = tags
-			.map((tag) => {
-				try {
-					const commitDate = execSync(`git log -1 --format=%ci "${tag}"`, {
-						cwd: root,
-						encoding: "utf8",
-					}).trim();
-					const date = new Date(commitDate);
-					const isBeta = tag.includes("-beta");
-
-					return {
-						tag,
-						version: tag.slice("v".length),
-						date,
-						dateFormatted: date.toLocaleDateString("en-US", {
-							year: "numeric",
-							month: "short",
-							day: "numeric",
-						}),
-						isBeta,
-					};
-				} catch {
-					return null;
-				}
-			})
-			.filter((v) => v !== null);
-
-		const html = `<!DOCTYPE html>
+function renderVersionsPage(versions) {
+	return `<!DOCTYPE html>
 <html lang="en">
 <head>
 	<meta charset="UTF-8">
@@ -164,7 +155,7 @@ async function generateVersionList() {
 						<div class="version-number">
 							${v.version}${v.isBeta ? '<span class="beta-badge">Beta</span>' : ""}
 						</div>
-						<div class="version-date">Released ${v.dateFormatted}</div>
+						<div class="version-date">Released ${v.releasedOn}</div>
 					</div>
 					<div class="arrow">→</div>
 				</a>
@@ -180,18 +171,17 @@ async function generateVersionList() {
 	</div>
 </body>
 </html>`;
-
-		const distDir = process.env.SPA_DIST_DIR
-			? path.resolve(process.env.SPA_DIST_DIR)
-			: path.join(root, "dist");
-		const versionsDir = path.join(distDir, "v");
-		await fs.mkdir(versionsDir, { recursive: true });
-
-		await fs.writeFile(path.join(versionsDir, "index.html"), html);
-		console.log(`Generated version list with ${versions.length} version(s)`);
-	} catch (error) {
-		console.error("Failed to generate version list:", error.message);
-	}
 }
 
-await generateVersionList();
+try {
+	const versions = releasesHighestFirst();
+	const versionsDir = path.join(DIST_DIR, "v");
+	await fs.mkdir(versionsDir, { recursive: true });
+	await fs.writeFile(
+		path.join(versionsDir, "index.html"),
+		renderVersionsPage(versions),
+	);
+	console.log(`Generated version list with ${versions.length} version(s)`);
+} catch (error) {
+	console.error("Failed to generate version list:", error.message);
+}

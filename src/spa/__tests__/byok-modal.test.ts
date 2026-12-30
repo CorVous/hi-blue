@@ -9,17 +9,68 @@ import {
 	validateOpenRouterKey,
 	writeKeyAndMeta,
 } from "../byok-modal.js";
+import { getEl, mountIndexPage } from "./fixtures/index-page";
+import { installLocalStorageStub } from "./fixtures/local-storage";
 import { waitUntilPasses } from "./fixtures/wait-until-passes";
+
+type DialogMethodMock = ReturnType<typeof vi.fn<() => void>>;
+
+function mockDialogMethods(): {
+	showModalSpy: DialogMethodMock;
+	closeSpy: DialogMethodMock;
+} {
+	const showModalSpy: DialogMethodMock = vi.fn();
+	const closeSpy: DialogMethodMock = vi.fn();
+	HTMLDialogElement.prototype.showModal = showModalSpy;
+	HTMLDialogElement.prototype.close = closeSpy;
+	return { showModalSpy, closeSpy };
+}
+
+function authKeyFetch(init: ResponseInit, body: unknown = { data: {} }) {
+	return vi.fn(async () => new Response(JSON.stringify(body), init));
+}
+
+function stubAuthKeyFetch(init: ResponseInit): void {
+	vi.stubGlobal("fetch", authKeyFetch(init));
+}
+
+function validateAgainst(init: ResponseInit, body?: unknown) {
+	return validateOpenRouterKey("key", authKeyFetch(init, body));
+}
+
+function stallUntilAborted(
+	_url: RequestInfo | URL,
+	init?: RequestInit,
+): Promise<Response> {
+	return new Promise((_resolve, reject) => {
+		init?.signal?.addEventListener("abort", () =>
+			reject(new DOMException("aborted", "AbortError")),
+		);
+	});
+}
+
+function storedMeta(store: Record<string, string>) {
+	return JSON.parse(store.openrouter_key_meta ?? "null");
+}
+
+function storeUnverifiedKey(store: Record<string, string>, key: string): void {
+	store.openrouter_key = key;
+	store.openrouter_key_meta = JSON.stringify({
+		validatedAt: "",
+		status: "unverified",
+		keySuffix: key.slice(-4),
+	});
+}
 
 describe("validateOpenRouterKey", () => {
 	it("hits GET https://openrouter.ai/api/v1/auth/key with Bearer auth", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			status: 200,
-			json: async () => ({ data: {} }),
-		});
+		const mockFetch = authKeyFetch({ status: 200 });
 		await validateOpenRouterKey("sk-or-v1-testkey", mockFetch);
 		expect(mockFetch).toHaveBeenCalledOnce();
-		const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+		const [url, init] = mockFetch.mock.calls[0] as unknown as [
+			string,
+			RequestInit,
+		];
 		expect(url).toBe("https://openrouter.ai/api/v1/auth/key");
 		expect((init.headers as Record<string, string>).Authorization).toBe(
 			"Bearer sk-or-v1-testkey",
@@ -27,53 +78,43 @@ describe("validateOpenRouterKey", () => {
 	});
 
 	it("returns validated on 200 with usage < limit", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			status: 200,
-			json: async () => ({ data: { usage: 10, limit: 100 } }),
-		});
-		const result = await validateOpenRouterKey("key", mockFetch);
+		const result = await validateAgainst(
+			{ status: 200 },
+			{ data: { usage: 10, limit: 100 } },
+		);
 		expect(result).toEqual({ kind: "validated" });
 	});
 
 	it("returns validated on 200 with no usage/limit fields", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			status: 200,
-			json: async () => ({ data: {} }),
-		});
-		const result = await validateOpenRouterKey("key", mockFetch);
+		const result = await validateAgainst({ status: 200 }, { data: {} });
 		expect(result).toEqual({ kind: "validated" });
 	});
 
 	it("returns rejected-402 on HTTP 402", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({ status: 402 });
-		const result = await validateOpenRouterKey("key", mockFetch);
+		const result = await validateAgainst({ status: 402 });
 		expect(result).toEqual({ kind: "rejected-402" });
 	});
 
 	it("returns rejected-402 on HTTP 200 when usage >= limit", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({
-			status: 200,
-			json: async () => ({ data: { usage: 100, limit: 100 } }),
-		});
-		const result = await validateOpenRouterKey("key", mockFetch);
+		const result = await validateAgainst(
+			{ status: 200 },
+			{ data: { usage: 100, limit: 100 } },
+		);
 		expect(result).toEqual({ kind: "rejected-402" });
 	});
 
 	it("returns rejected-401 on HTTP 401", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({ status: 401 });
-		const result = await validateOpenRouterKey("key", mockFetch);
+		const result = await validateAgainst({ status: 401 });
 		expect(result).toEqual({ kind: "rejected-401" });
 	});
 
 	it("returns rejected-other on HTTP 403", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({ status: 403 });
-		const result = await validateOpenRouterKey("key", mockFetch);
+		const result = await validateAgainst({ status: 403 });
 		expect(result).toEqual({ kind: "rejected-other", status: 403 });
 	});
 
 	it("returns network-or-5xx on HTTP 502", async () => {
-		const mockFetch = vi.fn().mockResolvedValue({ status: 502 });
-		const result = await validateOpenRouterKey("key", mockFetch);
+		const result = await validateAgainst({ status: 502 });
 		expect(result).toEqual({ kind: "network-or-5xx", status: 502 });
 	});
 
@@ -91,17 +132,9 @@ describe("validateOpenRouterKey timeout", () => {
 
 	it("aborts a stalled request after the timeout and reports network-or-5xx", async () => {
 		vi.useFakeTimers();
-		const stalledFetch = vi.fn(
-			(_url: string, init: RequestInit) =>
-				new Promise<Response>((_resolve, reject) => {
-					init.signal?.addEventListener("abort", () =>
-						reject(new DOMException("aborted", "AbortError")),
-					);
-				}),
-		);
 		const pending = validateOpenRouterKey(
 			"sk-or-v1-testkey",
-			stalledFetch as unknown as typeof fetch,
+			stallUntilAborted,
 		);
 		await vi.advanceTimersByTimeAsync(KEY_VALIDATION_TIMEOUT_MS);
 		await expect(pending).resolves.toEqual({
@@ -115,16 +148,7 @@ describe("storage helpers", () => {
 	let store: Record<string, string>;
 
 	beforeEach(() => {
-		store = {};
-		vi.stubGlobal("localStorage", {
-			getItem: (k: string) => store[k] ?? null,
-			setItem: (k: string, v: string) => {
-				store[k] = v;
-			},
-			removeItem: (k: string) => {
-				delete store[k];
-			},
-		});
+		store = installLocalStorageStub()._store;
 	});
 
 	afterEach(() => {
@@ -138,8 +162,7 @@ describe("storage helpers", () => {
 			keySuffix: "ykey",
 		});
 		expect(store.openrouter_key).toBe("sk-or-v1-mykey");
-		// biome-ignore lint/style/noNonNullAssertion: test assertion
-		const meta = JSON.parse(store.openrouter_key_meta!);
+		const meta = storedMeta(store);
 		expect(meta.validatedAt).toBe("2024-01-01T00:00:00.000Z");
 		expect(meta.status).toBe("validated");
 		expect(meta.keySuffix).toBe("ykey");
@@ -279,67 +302,32 @@ describe("formatRelativeTime", () => {
 	});
 });
 
-const MODAL_HTML = `
-<header>
-  <button id="byok-cog" type="button" aria-label="Settings" title="Settings">⚙</button>
-</header>
-<main>
-  <form id="composer">
-    <input id="prompt" type="text" placeholder="Enter a message…" autocomplete="off" />
-    <button id="send" type="submit">Send</button>
-  </form>
-  <pre id="output"></pre>
-</main>
-<dialog id="byok-dialog" aria-labelledby="byok-title">
-  <form method="dialog" id="byok-form">
-    <h2 id="byok-title">OpenRouter API Key</h2>
-    <p id="byok-mode-line"></p>
-    <label for="byok-key-input">API key</label>
-    <input id="byok-key-input" type="password" autocomplete="off" spellcheck="false" />
-    <p id="byok-status" role="status" aria-live="polite"></p>
-    <div id="byok-buttons">
-      <button id="byok-validate-save" type="button">Validate &amp; save</button>
-      <button id="byok-save-unverified" type="button" hidden>Save unverified</button>
-      <button id="byok-revalidate" type="button" hidden>Re-validate</button>
-      <button id="byok-replace" type="button" hidden>Replace key</button>
-      <button id="byok-clear" type="button" hidden>Clear key &amp; use free tier</button>
-    </div>
-    <button id="byok-close" type="button" aria-label="Close">Close</button>
-  </form>
-</dialog>
-`;
+function openModal(): void {
+	openByokModal();
+	initByokModal();
+}
 
-function getEl<T extends HTMLElement>(id: string): T {
-	const el = document.getElementById(id) as T | null;
-	if (!el) throw new Error(`Element #${id} not found`);
-	return el;
+function statusText(): string {
+	return getEl("#byok-status").textContent ?? "";
+}
+
+function typeKeyAndValidate(key: string, response: ResponseInit): void {
+	getEl<HTMLInputElement>("#byok-key-input").value = key;
+	stubAuthKeyFetch(response);
+	getEl("#byok-validate-save").click();
 }
 
 describe("openByokModal UI", () => {
 	let store: Record<string, string>;
-	let showModalSpy: ReturnType<typeof vi.fn>;
-	let closeSpy: ReturnType<typeof vi.fn>;
+	let showModalSpy: DialogMethodMock;
+	let closeSpy: DialogMethodMock;
 
 	beforeEach(() => {
-		document.body.innerHTML = MODAL_HTML;
+		mountIndexPage();
 
-		store = {};
-		vi.stubGlobal("localStorage", {
-			getItem: (k: string) => store[k] ?? null,
-			setItem: (k: string, v: string) => {
-				store[k] = v;
-			},
-			removeItem: (k: string) => {
-				delete store[k];
-			},
-		});
+		store = installLocalStorageStub()._store;
 
-		showModalSpy = vi.fn();
-		closeSpy = vi.fn();
-		// biome-ignore lint/suspicious/noExplicitAny: mocking prototype
-		HTMLDialogElement.prototype.showModal = showModalSpy as any;
-		// biome-ignore lint/suspicious/noExplicitAny: mocking prototype
-		HTMLDialogElement.prototype.close = closeSpy as any;
+		({ showModalSpy, closeSpy } = mockDialogMethods());
 	});
 
 	afterEach(() => {
@@ -354,20 +342,15 @@ describe("openByokModal UI", () => {
 
 	it("renders 'Currently using the free tier' when no key", () => {
 		openByokModal();
-		expect(getEl("byok-mode-line").textContent).toContain(
+		expect(getEl("#byok-mode-line").textContent).toContain(
 			"Currently using the free tier",
 		);
 	});
 
 	it("renders 'Currently using your key (not validated)' when key but no validatedAt", () => {
-		store.openrouter_key = "sk-or-v1-somekey";
-		store.openrouter_key_meta = JSON.stringify({
-			validatedAt: "",
-			status: "unverified",
-			keySuffix: "ekey",
-		});
+		storeUnverifiedKey(store, "sk-or-v1-somekey");
 		openByokModal();
-		expect(getEl("byok-mode-line").textContent).toContain(
+		expect(getEl("#byok-mode-line").textContent).toContain(
 			"Currently using your key (not validated)",
 		);
 	});
@@ -380,82 +363,59 @@ describe("openByokModal UI", () => {
 			keySuffix: "ekey",
 		});
 		openByokModal();
-		const text = getEl("byok-mode-line").textContent ?? "";
+		const text = getEl("#byok-mode-line").textContent ?? "";
 		expect(text).toContain("Currently using your key (validated just now)");
 	});
 
 	it("shows masked input value 'sk-or-v1-••••wxyz' when key saved", () => {
-		store.openrouter_key = "sk-or-v1-somewxyz";
-		store.openrouter_key_meta = JSON.stringify({
-			validatedAt: "",
-			status: "unverified",
-			keySuffix: "wxyz",
-		});
+		storeUnverifiedKey(store, "sk-or-v1-somewxyz");
 		openByokModal();
-		const input = getEl<HTMLInputElement>("byok-key-input");
+		const input = getEl<HTMLInputElement>("#byok-key-input");
 		expect(input.value).toBe("sk-or-v1-••••wxyz");
 	});
 
 	it("shows Validate & save only when no key", () => {
 		openByokModal();
-		expect(getEl("byok-validate-save").hidden).toBe(false);
-		expect(getEl("byok-revalidate").hidden).toBe(true);
-		expect(getEl("byok-replace").hidden).toBe(true);
-		expect(getEl("byok-clear").hidden).toBe(true);
+		expect(getEl("#byok-validate-save").hidden).toBe(false);
+		expect(getEl("#byok-revalidate").hidden).toBe(true);
+		expect(getEl("#byok-replace").hidden).toBe(true);
+		expect(getEl("#byok-clear").hidden).toBe(true);
 	});
 
 	it("shows Re-validate / Replace key / Clear when key saved", () => {
-		store.openrouter_key = "sk-or-v1-somekey";
-		store.openrouter_key_meta = JSON.stringify({
-			validatedAt: "",
-			status: "unverified",
-			keySuffix: "ekey",
-		});
+		storeUnverifiedKey(store, "sk-or-v1-somekey");
 		openByokModal();
-		expect(getEl("byok-validate-save").hidden).toBe(true);
-		expect(getEl("byok-revalidate").hidden).toBe(false);
-		expect(getEl("byok-replace").hidden).toBe(false);
-		expect(getEl("byok-clear").hidden).toBe(false);
+		expect(getEl("#byok-validate-save").hidden).toBe(true);
+		expect(getEl("#byok-revalidate").hidden).toBe(false);
+		expect(getEl("#byok-replace").hidden).toBe(false);
+		expect(getEl("#byok-clear").hidden).toBe(false);
 	});
 
 	it("empty input + Validate & save → non-empty error status, fetch NOT called", async () => {
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		const keyInput = getEl<HTMLInputElement>("byok-key-input");
+		const keyInput = getEl<HTMLInputElement>("#byok-key-input");
 		keyInput.value = "";
 
 		const mockFetch = vi.fn();
 		vi.stubGlobal("fetch", mockFetch);
 
-		getEl("byok-validate-save").click();
+		getEl("#byok-validate-save").click();
 		await Promise.resolve();
 
-		expect(getEl("byok-status").textContent).toBeTruthy();
+		expect(statusText()).toBeTruthy();
 		expect(mockFetch).not.toHaveBeenCalled();
 	});
 
 	it("valid key on Validate & save writes localStorage and renders 'Key validated.'", async () => {
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		const keyInput = getEl<HTMLInputElement>("byok-key-input");
-		keyInput.value = "sk-or-v1-goodkey";
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn().mockResolvedValue({
-				status: 200,
-				json: async () => ({ data: {} }),
-			}),
-		);
-
-		getEl("byok-validate-save").click();
+		typeKeyAndValidate("sk-or-v1-goodkey", { status: 200 });
 		await waitUntilPasses(() => {
 			expect(store.openrouter_key).toBe("sk-or-v1-goodkey");
 		});
 
-		expect(getEl("byok-status").textContent).toBe("Key validated.");
+		expect(statusText()).toBe("Key validated.");
 	});
 
 	it("a validated key that storage refuses says so instead of hanging on 'Validating…'", async () => {
@@ -466,31 +426,18 @@ describe("openByokModal UI", () => {
 			},
 			removeItem: () => undefined,
 		});
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		getEl<HTMLInputElement>("byok-key-input").value = "sk-or-v1-goodkey";
-		vi.stubGlobal(
-			"fetch",
-			vi.fn().mockResolvedValue({
-				status: 200,
-				json: async () => ({ data: {} }),
-			}),
-		);
-
-		getEl("byok-validate-save").click();
+		typeKeyAndValidate("sk-or-v1-goodkey", { status: 200 });
 		await waitUntilPasses(() => {
-			expect(getEl("byok-status").textContent).toContain(
-				"Couldn't store the key",
-			);
+			expect(statusText()).toContain("Couldn't store the key");
 		});
 		expect(closeSpy).not.toHaveBeenCalled();
 	});
 
 	it("Clear key keeps the dialog open and explains when storage is blocked", () => {
 		store.openrouter_key = "sk-or-v1-somekey";
-		openByokModal();
-		initByokModal();
+		openModal();
 		vi.stubGlobal("localStorage", {
 			getItem: (k: string) => store[k] ?? null,
 			setItem: () => undefined,
@@ -499,174 +446,119 @@ describe("openByokModal UI", () => {
 			},
 		});
 
-		getEl("byok-clear").click();
+		getEl("#byok-clear").click();
 
-		expect(getEl("byok-status").textContent).toContain(
-			"Couldn't clear the key",
-		);
+		expect(statusText()).toContain("Couldn't clear the key");
 		expect(closeSpy).not.toHaveBeenCalled();
 	});
 
 	it("401 → renders verbatim 401 copy, no storage write", async () => {
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		const keyInput = getEl<HTMLInputElement>("byok-key-input");
-		keyInput.value = "sk-or-v1-badkey";
-
-		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 401 }));
-
-		getEl("byok-validate-save").click();
+		typeKeyAndValidate("sk-or-v1-badkey", { status: 401 });
 		await waitUntilPasses(() => {
-			expect(getEl("byok-status").textContent).toContain(
-				"That key didn't authenticate",
-			);
+			expect(statusText()).toContain("That key didn't authenticate");
 		});
 
 		expect(store.openrouter_key).toBeUndefined();
 	});
 
 	it("402 → renders verbatim 402 copy, no storage write", async () => {
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		const keyInput = getEl<HTMLInputElement>("byok-key-input");
-		keyInput.value = "sk-or-v1-outofcredit";
-
-		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 402 }));
-
-		getEl("byok-validate-save").click();
+		typeKeyAndValidate("sk-or-v1-outofcredit", { status: 402 });
 		await waitUntilPasses(() => {
-			expect(getEl("byok-status").textContent).toContain("out of credit");
+			expect(statusText()).toContain("out of credit");
 		});
 
 		expect(store.openrouter_key).toBeUndefined();
 	});
 
 	it("5xx → reveals Save unverified button, renders 'Couldn't reach OpenRouter…'", async () => {
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		const keyInput = getEl<HTMLInputElement>("byok-key-input");
-		keyInput.value = "sk-or-v1-somekey";
-
-		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 502 }));
-
-		getEl("byok-validate-save").click();
+		typeKeyAndValidate("sk-or-v1-somekey", { status: 502 });
 		await waitUntilPasses(() => {
-			expect(getEl("byok-status").textContent).toContain(
-				"Couldn't reach OpenRouter",
-			);
+			expect(statusText()).toContain("Couldn't reach OpenRouter");
 		});
 
-		expect(getEl("byok-save-unverified").hidden).toBe(false);
+		expect(getEl("#byok-save-unverified").hidden).toBe(false);
 	});
 
 	it("clicking Save unverified writes meta with status 'unverified' and validatedAt: ''", async () => {
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		const keyInput = getEl<HTMLInputElement>("byok-key-input");
-		keyInput.value = "sk-or-v1-somekey1234";
-
-		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 502 }));
-		getEl("byok-validate-save").click();
+		typeKeyAndValidate("sk-or-v1-somekey1234", { status: 502 });
 		await waitUntilPasses(() => {
-			expect(getEl("byok-save-unverified").hidden).toBe(false);
+			expect(getEl("#byok-save-unverified").hidden).toBe(false);
 		});
 
-		getEl("byok-save-unverified").click();
+		getEl("#byok-save-unverified").click();
 		await Promise.resolve();
 
 		expect(store.openrouter_key).toBe("sk-or-v1-somekey1234");
-		// biome-ignore lint/style/noNonNullAssertion: test assertion
-		const meta = JSON.parse(store.openrouter_key_meta!);
+		const meta = storedMeta(store);
 		expect(meta.status).toBe("unverified");
 		expect(meta.validatedAt).toBe("");
 		expect(closeSpy).toHaveBeenCalled();
 	});
 
 	it("Re-validate uses stored key, updates meta.validatedAt on success", async () => {
-		store.openrouter_key = "sk-or-v1-storedkey";
-		store.openrouter_key_meta = JSON.stringify({
-			validatedAt: "",
-			status: "unverified",
-			keySuffix: "dkey",
-		});
+		storeUnverifiedKey(store, "sk-or-v1-storedkey");
 
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		vi.stubGlobal(
-			"fetch",
-			vi.fn().mockResolvedValue({
-				status: 200,
-				json: async () => ({ data: {} }),
-			}),
-		);
+		stubAuthKeyFetch({ status: 200 });
 
-		getEl("byok-revalidate").click();
+		getEl("#byok-revalidate").click();
 		await waitUntilPasses(() => {
-			expect(getEl("byok-status").textContent).toBe("Key validated.");
+			expect(statusText()).toBe("Key validated.");
 		});
 
-		const meta = JSON.parse(store.openrouter_key_meta);
+		const meta = storedMeta(store);
 		expect(meta.status).toBe("validated");
 		expect(meta.validatedAt).not.toBe("");
-		expect(getEl("byok-status").textContent).toBe("Key validated.");
+		expect(statusText()).toBe("Key validated.");
 	});
 
 	it("Save unverified after a failed Re-validate keeps the stored key, not the masked display text", async () => {
-		store.openrouter_key = "sk-or-v1-storedkey9876";
-		store.openrouter_key_meta = JSON.stringify({
-			validatedAt: "",
-			status: "unverified",
-			keySuffix: "9876",
-		});
+		storeUnverifiedKey(store, "sk-or-v1-storedkey9876");
 
-		openByokModal();
-		initByokModal();
-		expect(getEl<HTMLInputElement>("byok-key-input").value).toContain("••••");
+		openModal();
+		expect(getEl<HTMLInputElement>("#byok-key-input").value).toContain("••••");
 
-		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 503 }));
-		getEl("byok-revalidate").click();
+		stubAuthKeyFetch({ status: 503 });
+		getEl("#byok-revalidate").click();
 		await waitUntilPasses(() => {
-			expect(getEl("byok-save-unverified").hidden).toBe(false);
+			expect(getEl("#byok-save-unverified").hidden).toBe(false);
 		});
 
-		getEl("byok-save-unverified").click();
+		getEl("#byok-save-unverified").click();
 
 		expect(store.openrouter_key).toBe("sk-or-v1-storedkey9876");
-		// biome-ignore lint/style/noNonNullAssertion: test assertion
-		const meta = JSON.parse(store.openrouter_key_meta!);
+		const meta = storedMeta(store);
 		expect(meta.keySuffix).toBe("9876");
 		expect(meta.status).toBe("unverified");
 	});
 
 	it("Save unverified saves the key that failed validation even if the input changed since", async () => {
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		const keyInput = getEl<HTMLInputElement>("byok-key-input");
-		keyInput.value = "sk-or-v1-validatedkey";
-
-		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 502 }));
-		getEl("byok-validate-save").click();
+		typeKeyAndValidate("sk-or-v1-validatedkey", { status: 502 });
 		await waitUntilPasses(() => {
-			expect(getEl("byok-save-unverified").hidden).toBe(false);
+			expect(getEl("#byok-save-unverified").hidden).toBe(false);
 		});
 
-		keyInput.value = "sk-or-v1-editedafter";
-		getEl("byok-save-unverified").click();
+		getEl<HTMLInputElement>("#byok-key-input").value = "sk-or-v1-editedafter";
+		getEl("#byok-save-unverified").click();
 
 		expect(store.openrouter_key).toBe("sk-or-v1-validatedkey");
 	});
 
 	it("a second Validate & save click while one is in flight does not validate again", async () => {
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		getEl<HTMLInputElement>("byok-key-input").value = "sk-or-v1-somekey";
+		getEl<HTMLInputElement>("#byok-key-input").value = "sk-or-v1-somekey";
 
 		let respond: (value: { status: number }) => void = () => undefined;
 		const fetchMock = vi.fn(
@@ -677,53 +569,43 @@ describe("openByokModal UI", () => {
 		);
 		vi.stubGlobal("fetch", fetchMock);
 
-		getEl("byok-validate-save").click();
-		getEl("byok-validate-save").click();
-		getEl("byok-revalidate").click();
+		getEl("#byok-validate-save").click();
+		getEl("#byok-validate-save").click();
+		getEl("#byok-revalidate").click();
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 
 		respond({ status: 401 });
 		await waitUntilPasses(() => {
-			expect(getEl("byok-status").textContent).toContain("didn't authenticate");
+			expect(statusText()).toContain("didn't authenticate");
 		});
 
-		getEl("byok-validate-save").click();
+		getEl("#byok-validate-save").click();
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 		respond({ status: 401 });
 		await waitUntilPasses(() => {
-			expect(getEl("byok-status").textContent).toContain("didn't authenticate");
+			expect(statusText()).toContain("didn't authenticate");
 		});
 	});
 
 	it("a stalled validation times out, releases the lock, and ignored clicks say validation is in progress", async () => {
 		vi.useFakeTimers();
 		try {
-			openByokModal();
-			initByokModal();
+			openModal();
 
-			getEl<HTMLInputElement>("byok-key-input").value = "sk-or-v1-somekey";
+			getEl<HTMLInputElement>("#byok-key-input").value = "sk-or-v1-somekey";
 
-			const fetchMock = vi.fn(
-				(_url: string, init: RequestInit) =>
-					new Promise<Response>((_resolve, reject) => {
-						init.signal?.addEventListener("abort", () =>
-							reject(new DOMException("aborted", "AbortError")),
-						);
-					}),
-			);
+			const fetchMock = vi.fn(stallUntilAborted);
 			vi.stubGlobal("fetch", fetchMock);
 
-			getEl("byok-validate-save").click();
-			getEl("byok-validate-save").click();
-			expect(getEl("byok-status").textContent).toBe("Validation in progress…");
+			getEl("#byok-validate-save").click();
+			getEl("#byok-validate-save").click();
+			expect(statusText()).toBe("Validation in progress…");
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 
 			await vi.advanceTimersByTimeAsync(KEY_VALIDATION_TIMEOUT_MS);
-			expect(getEl("byok-status").textContent).toContain(
-				"Couldn't reach OpenRouter",
-			);
+			expect(statusText()).toContain("Couldn't reach OpenRouter");
 
-			getEl("byok-validate-save").click();
+			getEl("#byok-validate-save").click();
 			expect(fetchMock).toHaveBeenCalledTimes(2);
 			await vi.advanceTimersByTimeAsync(KEY_VALIDATION_TIMEOUT_MS);
 		} finally {
@@ -732,20 +614,14 @@ describe("openByokModal UI", () => {
 	});
 
 	it("Clear key removes both localStorage entries with no confirm prompt", async () => {
-		store.openrouter_key = "sk-or-v1-somekey";
-		store.openrouter_key_meta = JSON.stringify({
-			validatedAt: "",
-			status: "unverified",
-			keySuffix: "ekey",
-		});
+		storeUnverifiedKey(store, "sk-or-v1-somekey");
 
-		openByokModal();
-		initByokModal();
+		openModal();
 
 		const confirmSpy = vi.fn();
 		vi.stubGlobal("confirm", confirmSpy);
 
-		getEl("byok-clear").click();
+		getEl("#byok-clear").click();
 		await Promise.resolve();
 
 		expect(store.openrouter_key).toBeUndefined();
@@ -755,54 +631,34 @@ describe("openByokModal UI", () => {
 	});
 
 	it("Replace key clears masked input, removes readonly, switches to Validate & save mode", async () => {
-		store.openrouter_key = "sk-or-v1-somekey";
-		store.openrouter_key_meta = JSON.stringify({
-			validatedAt: "",
-			status: "unverified",
-			keySuffix: "ekey",
-		});
+		storeUnverifiedKey(store, "sk-or-v1-somekey");
 
-		openByokModal();
-		initByokModal();
+		openModal();
 
-		const keyInput = getEl<HTMLInputElement>("byok-key-input");
+		const keyInput = getEl<HTMLInputElement>("#byok-key-input");
 		expect(keyInput.hasAttribute("readonly")).toBe(true);
 
-		getEl("byok-replace").click();
+		getEl("#byok-replace").click();
 		await Promise.resolve();
 
 		expect(keyInput.value).toBe("");
 		expect(keyInput.hasAttribute("readonly")).toBe(false);
-		expect(getEl("byok-validate-save").hidden).toBe(false);
-		expect(getEl("byok-revalidate").hidden).toBe(true);
-		expect(getEl("byok-replace").hidden).toBe(true);
-		expect(getEl("byok-clear").hidden).toBe(true);
+		expect(getEl("#byok-validate-save").hidden).toBe(false);
+		expect(getEl("#byok-revalidate").hidden).toBe(true);
+		expect(getEl("#byok-replace").hidden).toBe(true);
+		expect(getEl("#byok-clear").hidden).toBe(true);
 	});
 });
 
 describe("initByokModal", () => {
-	let showModalSpy: ReturnType<typeof vi.fn>;
-	let store: Record<string, string>;
+	let showModalSpy: DialogMethodMock;
 
 	beforeEach(() => {
-		document.body.innerHTML = MODAL_HTML;
+		mountIndexPage();
 
-		store = {};
-		vi.stubGlobal("localStorage", {
-			getItem: (k: string) => store[k] ?? null,
-			setItem: (k: string, v: string) => {
-				store[k] = v;
-			},
-			removeItem: (k: string) => {
-				delete store[k];
-			},
-		});
+		installLocalStorageStub();
 
-		showModalSpy = vi.fn();
-		// biome-ignore lint/suspicious/noExplicitAny: mocking prototype
-		HTMLDialogElement.prototype.showModal = showModalSpy as any;
-		// biome-ignore lint/suspicious/noExplicitAny: mocking prototype
-		HTMLDialogElement.prototype.close = vi.fn() as any;
+		({ showModalSpy } = mockDialogMethods());
 	});
 
 	afterEach(() => {
@@ -812,7 +668,7 @@ describe("initByokModal", () => {
 
 	it("clicking #byok-cog calls openByokModal (showModal invoked)", () => {
 		initByokModal();
-		getEl("byok-cog").click();
+		getEl("#byok-cog").click();
 		expect(showModalSpy).toHaveBeenCalledOnce();
 	});
 

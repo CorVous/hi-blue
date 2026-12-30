@@ -1,4 +1,9 @@
-import { GRID_COLS, GRID_ROWS, isGridPosition } from "../game/direction.js";
+import {
+	GRID_COLS,
+	GRID_ROWS,
+	isGridPosition,
+	positionsEqual,
+} from "../game/direction.js";
 import type { GameSession } from "../game/game-session.js";
 import type {
 	AiId,
@@ -6,7 +11,8 @@ import type {
 	GridPosition,
 	WorldEntity,
 } from "../game/types.js";
-import { vistaMaskForDaemon } from "./vista-mask.js";
+import { setOptionalAttribute } from "./dom.js";
+import { cellKey, vistaMaskForDaemon } from "./vista-mask.js";
 
 let mapFocus: AiId | null = null;
 let activeSession: GameSession | null = null;
@@ -75,11 +81,8 @@ function holderLabel(entity: WorldEntity, state: GameState): string {
 	return !holderPersona ? "(none)" : `*${holderPersona.name}`;
 }
 
-function findHeldEntity(
-	aiId: AiId,
-	entities: WorldEntity[],
-): WorldEntity | undefined {
-	return entities.find((e) => e.holder === aiId);
+function satisfactionOf(entity: WorldEntity): string {
+	return entity.satisfactionState ?? "pending";
 }
 
 interface CellInfo {
@@ -93,15 +96,11 @@ interface CellInfo {
 
 function computeCellInfo(roomPos: GridPosition, state: GameState): CellInfo {
 	for (const [aiId, spatial] of Object.entries(state.personaSpatial)) {
-		if (
-			spatial &&
-			spatial.position.row === roomPos.row &&
-			spatial.position.col === roomPos.col
-		) {
+		if (spatial && positionsEqual(spatial.position, roomPos)) {
 			const persona = state.personas[aiId];
 			if (!persona) continue;
 
-			const heldEntity = findHeldEntity(aiId, state.world.entities);
+			const heldEntity = state.world.entities.find((e) => e.holder === aiId);
 			const holdText = heldEntity
 				? `${heldEntity.name} (${heldEntity.id})`
 				: "nothing";
@@ -115,20 +114,18 @@ function computeCellInfo(roomPos: GridPosition, state: GameState): CellInfo {
 		}
 	}
 
-	const entitiesAtPos = state.world.entities.filter((e) => {
-		if (!isGridPosition(e.holder)) return false;
-		return e.holder.row === roomPos.row && e.holder.col === roomPos.col;
-	});
+	const entitiesAtPos = state.world.entities.filter(
+		(e) => isGridPosition(e.holder) && positionsEqual(e.holder, roomPos),
+	);
 
 	const obstacle = entitiesAtPos.find((e) => e.kind === "obstacle");
 	if (obstacle) {
-		const satisfaction = obstacle.satisfactionState ?? "pending";
 		return {
 			glyph: "##",
 			tooltip: `${obstacle.name} · ${obstacle.id} · obstacle`,
 			kind: "obstacle",
 			entityId: obstacle.id,
-			satisfaction,
+			satisfaction: satisfactionOf(obstacle),
 		};
 	}
 
@@ -136,8 +133,8 @@ function computeCellInfo(roomPos: GridPosition, state: GameState): CellInfo {
 	const objSpace = entitiesAtPos.find((e) => e.kind === "objective_space");
 
 	if (objObj && objSpace && objObj.pairsWithSpaceId === objSpace.id) {
-		const objSatisfaction = objObj.satisfactionState ?? "pending";
-		const spaceSatisfaction = objSpace.satisfactionState ?? "pending";
+		const objSatisfaction = satisfactionOf(objObj);
+		const spaceSatisfaction = satisfactionOf(objSpace);
 		return {
 			glyph: "**",
 			tooltip: `${objObj.name} on ${objSpace.name} · ${objObj.id}+${objSpace.id} · ${objSatisfaction}/${spaceSatisfaction}`,
@@ -148,7 +145,7 @@ function computeCellInfo(roomPos: GridPosition, state: GameState): CellInfo {
 	}
 
 	if (objObj) {
-		const satisfaction = objObj.satisfactionState ?? "pending";
+		const satisfaction = satisfactionOf(objObj);
 		const holder = holderLabel(objObj, state);
 		return {
 			glyph: "* ",
@@ -160,7 +157,7 @@ function computeCellInfo(roomPos: GridPosition, state: GameState): CellInfo {
 	}
 
 	if (objSpace) {
-		const satisfaction = objSpace.satisfactionState ?? "pending";
+		const satisfaction = satisfactionOf(objSpace);
 		return {
 			glyph: "+ ",
 			tooltip: `${objSpace.name} · ${objSpace.id} · ${satisfaction} · (none)`,
@@ -174,7 +171,7 @@ function computeCellInfo(roomPos: GridPosition, state: GameState): CellInfo {
 		(e) => e.kind === "interesting_object",
 	);
 	if (interesting) {
-		const satisfaction = interesting.satisfactionState ?? "pending";
+		const satisfaction = satisfactionOf(interesting);
 		const holder = holderLabel(interesting, state);
 		return {
 			glyph: "o ",
@@ -211,29 +208,19 @@ function paintCell(cell: HTMLElement, state: GameState): void {
 	if (tooltipSpan) tooltipSpan.textContent = cellInfo.tooltip;
 
 	cell.setAttribute("data-kind", cellInfo.kind);
-
-	if (cellInfo.entityId) {
-		cell.setAttribute("data-entity-id", cellInfo.entityId);
-	} else {
-		cell.removeAttribute("data-entity-id");
-	}
+	setOptionalAttribute(cell, "data-entity-id", cellInfo.entityId);
+	setOptionalAttribute(cell, "data-ai", cellInfo.aiId);
 
 	if (cellInfo.aiId) {
-		cell.setAttribute("data-ai", cellInfo.aiId);
 		const persona = state.personas[cellInfo.aiId];
 		if (persona?.color) {
 			cell.style.color = persona.color;
 		}
 	} else {
-		cell.removeAttribute("data-ai");
 		cell.style.color = "";
 	}
 
-	if (cellInfo.satisfaction) {
-		cell.setAttribute("data-satisfaction", cellInfo.satisfaction);
-	} else {
-		cell.removeAttribute("data-satisfaction");
-	}
+	setOptionalAttribute(cell, "data-satisfaction", cellInfo.satisfaction);
 }
 
 export function renderWorldMap(
@@ -255,7 +242,7 @@ export function renderWorldMap(
 		for (let col = 0; col < GRID_COLS; col++) {
 			const cell = doc.createElement("span");
 			cell.className = "dev-map-cell";
-			cell.setAttribute("data-cell", `${row},${col}`);
+			cell.setAttribute("data-cell", cellKey({ row, col }));
 
 			const glyphSpan = doc.createElement("span");
 			glyphSpan.className = "dev-map-glyph";

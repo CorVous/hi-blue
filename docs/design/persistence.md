@@ -21,8 +21,9 @@ Each session is a set of localStorage keys under one prefix:
 
 - **Writers commit in a fixed order.** Every writer (`saveActiveSession`,
   `dupSession`, `archiveSession`, `seedFromArchive`) writes meta, then
-  daemons, then `engine.dat`. There is no rollback, so a failure partway must
-  never load as `ok`:
+  daemons, then `engine.dat`. The daemons-then-engine half lives in one
+  function (`writeDaemonsThenEngine`), so the order cannot drift between
+  writers. There is no rollback, so a failure partway must never load as `ok`:
   - **Re-saves use a saving marker.** `saveActiveSession` first writes
     `sessions/<id>/saving`, then the three files, and removes the marker last.
     A present marker means a save was interrupted, and the loader reports the
@@ -87,8 +88,9 @@ Each session is a set of localStorage keys under one prefix:
   because it has nothing to display.
 - **Storage failures are swallowed.** Writes that only clean up or move the
   pointer (`setActiveSessionId`, `clearActiveSession`,
-  `deactivateActiveSession`, `rm*`, and reading metadata for the picker) go
-  through `ignoringStorageErrors`. Private mode or a blocked localStorage must
+  `deactivateActiveSession`, `rm*`) go through `ignoringStorageErrors`, and
+  reads with a sensible fallback go through `readStorageOr`. The picker's
+  daemon-file list keeps the entries read before a failure. Private mode or a blocked localStorage must
   not crash the SPA. `saveActiveSession` is the exception: it reports
   `quota` / `unavailable` / `unknown` so the game can show the persistence
   warning.
@@ -101,6 +103,11 @@ Each session is a set of localStorage keys under one prefix:
   land on top of an existing or archived one.
   `mintSessionId` returns a new id without activating it.
   `mintAndActivateNewSession` also sets the pointer.
+- **Stored `meta.json` is not trusted.** `parseStoredMeta` drops any field
+  whose type is wrong, so every reader of an existing meta agrees on what
+  counts as missing. The pre-v6 `phase` stays a separate field
+  (`preV6Phase`): only the version-mismatch picker row may use it as the
+  epoch, and a re-save must not.
 - **Epoch and `createdAt`.** Both survive re-saves (read back from the
   existing `meta.json`). An explicit `createdAt` passed to
   `saveActiveSession` still wins. `seedFromArchive` increments the epoch. The
@@ -156,6 +163,12 @@ Each session is a set of localStorage keys under one prefix:
   the round before the reload are not replayed to the model. From the second
   round on, everything is back to normal. Persisting them would change the
   save format and need a schema bump.
+- **Any throw while restoring means `broken`.** `deserializeSession` has one
+  `try` around the whole restore, so base64, UTF-8, JSON and shape failures
+  need no handling of their own.
+- **State goes into and comes out of JSON without extra clones.**
+  `JSON.stringify` already copies the state being saved, and the parsed
+  payload belongs to the restored state alone.
 - `deserializeSession` takes the boundary as a parameter, defaulting to the
   live boundary. Tests can then check the gate against another cutoff.
 

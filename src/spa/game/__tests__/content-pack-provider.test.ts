@@ -8,22 +8,13 @@ import {
 	DUAL_CONTENT_PACK_SYSTEM_PROMPT,
 	type DualBindingContentPackInput,
 } from "../content-pack-provider.js";
+import { jsonModeReply } from "./fixtures/json-mode-reply.js";
 
 const OUTER_ATTEMPT_BUDGET = 3;
 const FIRST_RETRY_BACKOFF_MS = 1_000;
 const CORRECTIVE_FEEDBACK_MARKER = "Your previous attempt failed validation";
 
 type ChatMessage = { role: string; content: string };
-
-function chatReply(payload: unknown): {
-	content: string;
-	reasoning: null;
-} {
-	return {
-		content: typeof payload === "string" ? payload : JSON.stringify(payload),
-		reasoning: null,
-	};
-}
 
 function messagesOfCall(chatFn: Mock, callIndex: number): ChatMessage[] {
 	const messages = chatFn.mock.calls[callIndex]?.[0]?.messages as
@@ -56,6 +47,62 @@ function dualInputFor(
 				obstacleCount,
 			},
 		],
+	};
+}
+
+function makeRawPack<Binding>(
+	setting: string,
+	binding: Binding,
+	obstacleCount: number,
+) {
+	return {
+		setting,
+		wallName: "concrete barrier",
+		bindings: [binding],
+		decoys: [
+			{
+				id: "decoy-0",
+				name: "Old Disc",
+				examineDescription: "A small tarnished disc.",
+				proximityFlavor: "The disc gleams.",
+				useOutcome: "Nothing.",
+			},
+			{
+				id: "decoy-1",
+				name: "Plain Coin",
+				examineDescription: "A coin from another era.",
+				proximityFlavor: "The coin catches light.",
+				useOutcome: "Nothing.",
+			},
+		],
+		obstacles: Array.from({ length: obstacleCount }, (_, i) => ({
+			id: `obstacle-${i}`,
+			name: "Rusted Gate",
+			examineDescription: "An old rusted gate blocking the path.",
+			shiftFlavor: "The gate grinds across the floor.",
+		})),
+	};
+}
+
+function makeCarryBinding(objectName: string, spaceName: string) {
+	const object: Record<string, unknown> = {
+		id: "carry-0-obj",
+		name: objectName,
+		examineDescription: `An object. It belongs on the ${spaceName.toLowerCase()}.`,
+		useOutcome: "You turn it over in your hands.",
+		placementFlavor: `{actor} sets it on the ${spaceName.toLowerCase()}.`,
+		proximityFlavor: "It hums faintly nearby.",
+	};
+	return {
+		id: "carry-0",
+		type: "carry",
+		object,
+		space: {
+			id: "carry-0-space",
+			name: spaceName,
+			examineDescription: "A sturdy mount with a subtle indentation.",
+			proximityFlavor: "The space vibrates softly.",
+		},
 	};
 }
 
@@ -111,56 +158,19 @@ describe("BrowserContentPackProvider — dual outer-retry layer", () => {
 	});
 
 	function buildDualResponse() {
-		const mkPack = (setting: string, objName: string, spaceName: string) => ({
-			setting,
-			wallName: "concrete barrier",
-			bindings: [
-				{
-					id: "carry-0",
-					type: "carry",
-					object: {
-						id: "carry-0-obj",
-						name: objName,
-						examineDescription: `An object. It belongs on the ${spaceName.toLowerCase()}.`,
-						useOutcome: "You turn it over in your hands.",
-						placementFlavor: `{actor} sets it on the ${spaceName.toLowerCase()}.`,
-						proximityFlavor: "It hums faintly nearby.",
-					},
-					space: {
-						id: "carry-0-space",
-						name: spaceName,
-						examineDescription: "A sturdy mount with a subtle indentation.",
-						proximityFlavor: "The space vibrates softly.",
-					},
-				},
-			],
-			decoys: [
-				{
-					id: "decoy-0",
-					name: "Old Disc",
-					examineDescription: "A small tarnished disc.",
-					proximityFlavor: "The disc gleams.",
-					useOutcome: "Nothing.",
-				},
-				{
-					id: "decoy-1",
-					name: "Plain Coin",
-					examineDescription: "A coin from another era.",
-					proximityFlavor: "The coin catches light.",
-					useOutcome: "Nothing.",
-				},
-			],
-			obstacles: [],
-		});
 		return {
 			phases: [
 				{
-					packA: mkPack(
+					packA: makeRawPack(
 						"abandoned subway station",
-						"Iron Key",
-						"Brass Pedestal",
+						makeCarryBinding("Iron Key", "Brass Pedestal"),
+						0,
 					),
-					packB: mkPack("sun-baked salt flat", "Bone Token", "Survey Marker"),
+					packB: makeRawPack(
+						"sun-baked salt flat",
+						makeCarryBinding("Bone Token", "Survey Marker"),
+						0,
+					),
 				},
 			],
 		};
@@ -171,7 +181,7 @@ describe("BrowserContentPackProvider — dual outer-retry layer", () => {
 	): unknown {
 		const response = buildDualResponse();
 		const object = response.phases[0]?.packA.bindings[0]?.object;
-		mutate(object as Record<string, unknown>);
+		if (object) mutate(object);
 		return response;
 	}
 
@@ -179,13 +189,13 @@ describe("BrowserContentPackProvider — dual outer-retry layer", () => {
 		const mockChatFn = vi
 			.fn()
 			.mockResolvedValueOnce(
-				chatReply(
+				jsonModeReply(
 					dualResponseWithPackAObject((object) => {
 						delete object.examineDescription;
 					}),
 				),
 			)
-			.mockResolvedValueOnce(chatReply(buildDualResponse()));
+			.mockResolvedValueOnce(jsonModeReply(buildDualResponse()));
 
 		const provider = new BrowserContentPackProvider({ chatFn: mockChatFn });
 		const result = await provider.generateDualContentPacks(dualInput);
@@ -204,20 +214,20 @@ describe("BrowserContentPackProvider — dual outer-retry layer", () => {
 		const mockChatFn = vi
 			.fn()
 			.mockResolvedValueOnce(
-				chatReply(
+				jsonModeReply(
 					dualResponseWithPackAObject((object) => {
 						delete object.name;
 					}),
 				),
 			)
 			.mockResolvedValueOnce(
-				chatReply(
+				jsonModeReply(
 					dualResponseWithPackAObject((object) => {
 						object.placementFlavor = "Sets it on the pedestal.";
 					}),
 				),
 			)
-			.mockResolvedValueOnce(chatReply(buildDualResponse()));
+			.mockResolvedValueOnce(jsonModeReply(buildDualResponse()));
 
 		const provider = new BrowserContentPackProvider({ chatFn: mockChatFn });
 		const result = await provider.generateDualContentPacks(dualInput);
@@ -300,7 +310,7 @@ describe("BrowserContentPackProvider — dual outer-retry layer", () => {
 					retryAfterSec: 3,
 				}),
 			)
-			.mockResolvedValueOnce(chatReply(buildDualResponse()));
+			.mockResolvedValueOnce(jsonModeReply(buildDualResponse()));
 
 		const provider = new BrowserContentPackProvider({ chatFn: mockChatFn });
 		const promise = provider.generateDualContentPacks(dualInput);
@@ -316,7 +326,7 @@ describe("BrowserContentPackProvider — dual outer-retry layer", () => {
 
 	it("Test 4 — budget exhaustion bubbles the last ContentPackError", async () => {
 		const mockChatFn = vi.fn().mockResolvedValue(
-			chatReply(
+			jsonModeReply(
 				dualResponseWithPackAObject((object) => {
 					delete object.useOutcome;
 				}),
@@ -335,8 +345,8 @@ describe("BrowserContentPackProvider — dual outer-retry layer", () => {
 		vi.useFakeTimers();
 		const mockChatFn = vi
 			.fn()
-			.mockResolvedValueOnce(chatReply("{not valid json"))
-			.mockResolvedValueOnce(chatReply(buildDualResponse()));
+			.mockResolvedValueOnce(jsonModeReply("{not valid json"))
+			.mockResolvedValueOnce(jsonModeReply(buildDualResponse()));
 
 		const provider = new BrowserContentPackProvider({ chatFn: mockChatFn });
 		const promise = provider.generateDualContentPacks(dualInput);
@@ -353,11 +363,8 @@ describe("BrowserContentPackProvider — dual outer-retry layer", () => {
 });
 
 describe("BrowserContentPackProvider — corrective feedback strengthening", () => {
-	function asDualResponse(response: unknown): unknown {
-		const pack = (response as { pack: unknown }).pack;
-		return {
-			phases: [{ packA: pack, packB: structuredClone(pack) }],
-		};
+	function asDualResponse(pack: unknown): unknown {
+		return { phases: [{ packA: pack, packB: structuredClone(pack) }] };
 	}
 
 	const carryInput = dualInputFor(
@@ -371,114 +378,37 @@ describe("BrowserContentPackProvider — corrective feedback strengthening", () 
 	);
 
 	function buildValidCarryPack() {
-		return {
-			pack: {
-				setting: "abandoned subway station",
-				wallName: "concrete barrier",
-				bindings: [
-					{
-						id: "carry-0",
-						type: "carry",
-						object: {
-							id: "carry-0-obj",
-							name: "Iron Key",
-							examineDescription:
-								"An iron key. It looks like it belongs on the brass pedestal.",
-							useOutcome: "You turn the key over in your hands.",
-							placementFlavor: "{actor} sets the key on its mount.",
-							proximityFlavor: "The key hums faintly near the pedestal.",
-						} as Record<string, unknown>,
-						space: {
-							id: "carry-0-space",
-							name: "Brass Pedestal",
-							examineDescription:
-								"A sturdy brass mount with a subtle indentation on its surface.",
-							proximityFlavor: "The pedestal thrums softly nearby.",
-						},
-					},
-				],
-				decoys: [
-					{
-						id: "decoy-0",
-						name: "Brass Disc",
-						examineDescription: "A small decorative disc of tarnished brass.",
-						proximityFlavor: "The disc gleams faintly.",
-						useOutcome: "Nothing happens.",
-					},
-					{
-						id: "decoy-1",
-						name: "Old Coin",
-						examineDescription: "A weathered coin from a past era.",
-						proximityFlavor: "The coin catches the light.",
-						useOutcome: "Nothing happens.",
-					},
-				],
-				obstacles: [
-					{
-						id: "obstacle-0",
-						name: "Rusted Gate",
-						examineDescription: "An old rusted gate blocking the path.",
-						shiftFlavor:
-							"The rusted gate scrapes along the floor with a grinding shriek.",
-					},
-				],
-			},
-		};
+		return makeRawPack(
+			"abandoned subway station",
+			makeCarryBinding("Iron Key", "Brass Pedestal"),
+			1,
+		);
 	}
 
 	function buildValidUseSpacePack() {
-		return {
-			pack: {
-				setting: "abandoned subway station",
-				wallName: "concrete barrier",
-				bindings: [
-					{
-						id: "useSpace-0",
-						type: "use_space",
-						space: {
-							id: "useSpace-0-space",
-							name: "Control Panel",
-							examineDescription:
-								"A panel with buttons and levers you can press.",
-							proximityFlavor: "The panel hums faintly.",
-							activationFlavor: "The panel lights up.",
-							satisfactionFlavor: "The panel fires a burst of light.",
-							postExamineDescription: "The panel is now active.",
-							postLookFlavor: "The panel glows.",
-						},
-					},
-				],
-				decoys: [
-					{
-						id: "decoy-0",
-						name: "Old Disc",
-						examineDescription: "A small tarnished disc.",
-						proximityFlavor: "The disc gleams.",
-						useOutcome: "Nothing.",
-					},
-					{
-						id: "decoy-1",
-						name: "Plain Coin",
-						examineDescription: "A coin from another era.",
-						proximityFlavor: "The coin catches light.",
-						useOutcome: "Nothing.",
-					},
-				],
-				obstacles: [
-					{
-						id: "obstacle-0",
-						name: "Rusted Gate",
-						examineDescription: "An old rusted gate blocking the path.",
-						shiftFlavor: "The gate grinds across the floor.",
-					},
-				],
+		return makeRawPack(
+			"abandoned subway station",
+			{
+				id: "useSpace-0",
+				type: "use_space",
+				space: {
+					id: "useSpace-0-space",
+					name: "Control Panel",
+					examineDescription: "A panel with buttons and levers you can press.",
+					proximityFlavor: "The panel hums faintly.",
+					activationFlavor: "The panel lights up.",
+					satisfactionFlavor: "The panel fires a burst of light.",
+					postExamineDescription: "The panel is now active.",
+					postLookFlavor: "The panel glows.",
+				},
 			},
-		};
+			1,
+		);
 	}
 
 	function carryPackWithSwitchDecoy() {
 		const pack = buildValidCarryPack();
-		const [decoy] = pack.pack.decoys;
+		const [decoy] = pack.decoys;
 		if (decoy) {
 			decoy.examineDescription =
 				"An old switch you might find in a forgotten panel.";
@@ -493,8 +423,8 @@ describe("BrowserContentPackProvider — corrective feedback strengthening", () 
 	): Promise<ChatMessage[]> {
 		const mockChatFn = vi
 			.fn()
-			.mockResolvedValueOnce(chatReply(brokenDualResponse))
-			.mockResolvedValueOnce(chatReply(asDualResponse(validPack)));
+			.mockResolvedValueOnce(jsonModeReply(brokenDualResponse))
+			.mockResolvedValueOnce(jsonModeReply(asDualResponse(validPack)));
 
 		const provider = new BrowserContentPackProvider({ chatFn: mockChatFn });
 		await provider.generateDualContentPacks(input);
@@ -524,7 +454,7 @@ describe("BrowserContentPackProvider — corrective feedback strengthening", () 
 
 	it("groups identical errors from packA and packB under separate pack labels", () => {
 		const brokenPack = buildValidCarryPack();
-		delete brokenPack.pack.bindings[0]?.object.name;
+		delete brokenPack.bindings[0]?.object.name;
 		const result = validateBoundDualContentPack(asDualResponse(brokenPack), {
 			skeletons: carryInput.phases[0]?.bindings ?? [],
 			decoys: [{ id: "decoy-0" }, { id: "decoy-1" }],
@@ -555,7 +485,7 @@ describe("BrowserContentPackProvider — corrective feedback strengthening", () 
 
 	it("includes the use-cue keyword hint list for a missing-use-cue UseSpace error", async () => {
 		const brokenPack = buildValidUseSpacePack();
-		const [binding] = brokenPack.pack.bindings;
+		const [binding] = brokenPack.bindings;
 		if (binding) {
 			binding.space.examineDescription =
 				"A featureless surface set into the wall.";

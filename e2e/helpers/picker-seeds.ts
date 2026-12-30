@@ -1,6 +1,7 @@
 import { obfuscateEngineBlob } from "./engine-blob.js";
+import { sessionStorageItems } from "./storage-keys.js";
 
-const LIVE_SESSION_SCHEMA_VERSION = 12;
+export const LIVE_SESSION_SCHEMA_VERSION = 12;
 
 function okSealedEnginePayload(): Record<string, unknown> {
 	const stubPack = {
@@ -57,18 +58,19 @@ export function pickerOkSessionFiles(
 	};
 }
 
+export function storageSeedScript(items: Record<string, string>): string {
+	return `
+		for (const [key, value] of Object.entries(${JSON.stringify(items)})) {
+			localStorage.setItem(key, value);
+		}
+	`;
+}
+
 export function pickerOkSessionSeedScript(
 	id: string,
 	lastSavedAt: string,
 ): string {
-	const files = pickerOkSessionFiles(lastSavedAt);
-	return `
-		(function() {
-			const prefix = 'hi-blue:sessions/${id}/';
-			const files = ${JSON.stringify(files)};
-			for (const [name, content] of Object.entries(files)) {
-				localStorage.setItem(prefix + name, content);
-			}
-		})();
-	`;
+	return storageSeedScript(
+		sessionStorageItems(id, pickerOkSessionFiles(lastSavedAt)),
+	);
 }

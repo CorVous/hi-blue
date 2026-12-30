@@ -1,15 +1,17 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
-	collectPageErrors,
-	expectNoPageErrors,
 	goToGame,
+	nearlySpendBudget,
+	reloadIntoGame,
+	reloadWithEditedEngine,
 	requireActiveSessionId,
+	sendMessage,
+	testExpectingNoPageErrors as test,
+	transcriptOf,
 	waitForActiveSessionEngine,
 	waitForRound,
-	writeActiveSessionEngine,
+	waitForRoundSettled,
 } from "./helpers";
-
-const NEARLY_SPENT_USD = 0.001;
 
 async function playRound(
 	page: Page,
@@ -17,14 +19,9 @@ async function playRound(
 	text: string,
 	round: number,
 ): Promise<void> {
-	await page.fill("#prompt", text);
-	await expect(page.locator("#send")).toBeEnabled();
-	await page.click("#send");
+	await sendMessage(page, text);
 	await waitForRound(page, sessionId, round);
-	await expect(page.locator("#stage")).not.toHaveAttribute(
-		"data-round-in-flight",
-		"true",
-	);
+	await waitForRoundSettled(page);
 }
 
 function transcriptLines(
@@ -33,7 +30,7 @@ function transcriptLines(
 ): Promise<string[][]> {
 	return Promise.all(
 		ids.map((id) =>
-			page.locator(`[data-transcript="${id}"] .msg-line`).allInnerTexts(),
+			transcriptOf(page, id).locator(".msg-line").allInnerTexts(),
 		),
 	);
 }
@@ -41,34 +38,29 @@ function transcriptLines(
 test("an exhausted Daemon's panel reads the same live as after a reload", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-	const { ids, names } = await goToGame(page, { sse: ["still here"] });
-	const exhaustedId = ids[0] ?? "";
-	const { sessionId, sealed } = await waitForActiveSessionEngine(page);
-	const exhaustedBudget = sealed.budgets?.[exhaustedId];
-	if (!exhaustedBudget) throw new Error("e2e: no budget for the first Daemon");
-	exhaustedBudget.remaining = NEARLY_SPENT_USD;
-	await writeActiveSessionEngine(page, sessionId, sealed);
-	await page.reload();
-	await expect(page.locator("#composer")).toBeVisible({ timeout: 15_000 });
+	const { ids, names } = await goToGame(page);
+	const exhaustedId = ids[0];
+	await waitForActiveSessionEngine(page);
+	const sessionId = await requireActiveSessionId(page);
+	await reloadWithEditedEngine(
+		page,
+		(sealed) => nearlySpendBudget(sealed, exhaustedId),
+		{ timeout: 15_000 },
+	);
 	expect(await requireActiveSessionId(page)).toBe(sessionId);
 
 	await playRound(page, sessionId, `*${names[1]} spend the last of it`, 1);
 	await playRound(page, sessionId, `*${names[1]} anyone there`, 2);
 
-	const exhaustedPanel = page.locator(`[data-transcript="${exhaustedId}"]`);
-	await expect(
-		exhaustedPanel.locator(".msg-line", { hasText: "is unresponsive" }),
-	).toHaveCount(1);
+	const unresponsiveLines = transcriptOf(page, exhaustedId).locator(
+		".msg-line",
+		{ hasText: "is unresponsive" },
+	);
+	await expect(unresponsiveLines).toHaveCount(1);
 	const live = await transcriptLines(page, ids);
 
-	await page.reload();
-	await expect(page.locator("#composer")).toBeVisible({ timeout: 15_000 });
-	await expect(
-		exhaustedPanel.locator(".msg-line", { hasText: "is unresponsive" }),
-	).toHaveCount(1);
+	await reloadIntoGame(page, { timeout: 15_000 });
+	await expect(unresponsiveLines).toHaveCount(1);
 
 	expect(await transcriptLines(page, ids)).toEqual(live);
-
-	await expectNoPageErrors(page, pageErrors);
 });

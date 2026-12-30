@@ -1,7 +1,10 @@
-import type {
-	PendingBootstrap,
-	PendingCallMeta,
+import {
+	PENDING_CALL_RETRY_MAX,
+	type PendingBootstrap,
+	type PendingCallMeta,
 } from "../game/pending-bootstrap.js";
+import { type DaemonFooterPipState, paintPip } from "./daemon-footer.js";
+import { findField } from "./dom.js";
 
 const ELAPSED_TICK_INTERVAL_MS = 100;
 
@@ -9,21 +12,19 @@ let _tickerInterval: ReturnType<typeof setInterval> | undefined;
 let _tickerContainer: HTMLElement | undefined;
 let _currentMeta: PendingCallMeta | undefined;
 
-function getStatusInfo(status: PendingBootstrap["status"]): {
-	pip: string;
-	word: string;
-	state: string;
-} {
-	switch (status) {
-		case "pending":
-		case "personas-ready":
-			return { pip: "●", word: "fetching", state: "in-flight" };
-		case "failed":
-			return { pip: "✕", word: "errored", state: "errored" };
-		case "ready":
-			return { pip: "○", word: "ready", state: "idle" };
-	}
-}
+const FETCHING = { word: "fetching", pipState: "in-flight" } as const;
+
+const STATUS_DISPLAY: Readonly<
+	Record<
+		PendingBootstrap["status"],
+		{ word: string; pipState: DaemonFooterPipState }
+	>
+> = {
+	pending: FETCHING,
+	"personas-ready": FETCHING,
+	failed: { word: "errored", pipState: "errored" },
+	ready: { word: "ready", pipState: "idle" },
+};
 
 function formatElapsed(startedAtMs: number | undefined): string | undefined {
 	if (startedAtMs === undefined) return undefined;
@@ -31,26 +32,15 @@ function formatElapsed(startedAtMs: number | undefined): string | undefined {
 	return `${elapsed.toFixed(1)}s elapsed`;
 }
 
-function field(containerEl: HTMLElement, name: string): HTMLElement | null {
-	return containerEl.querySelector<HTMLElement>(`[data-field="${name}"]`);
-}
-
 function showOptional(
 	sep: HTMLElement | null,
 	el: HTMLElement | null,
 	text: string | undefined,
 ): void {
-	if (sep) {
-		sep.setAttribute("hidden", "");
-		if (text) sep.removeAttribute("hidden");
-	}
+	if (sep) sep.hidden = !text;
 	if (!el) return;
-	if (text) {
-		el.textContent = text;
-		el.removeAttribute("hidden");
-	} else {
-		el.setAttribute("hidden", "");
-	}
+	el.hidden = !text;
+	if (text) el.textContent = text;
 }
 
 function updatePendingStripContent(
@@ -58,38 +48,35 @@ function updatePendingStripContent(
 	pending: PendingBootstrap,
 	callMeta?: PendingCallMeta,
 ): void {
-	const statusInfo = getStatusInfo(pending.status);
+	const { word, pipState } = STATUS_DISPLAY[pending.status];
 
-	const pipEl = field(containerEl, "pip");
-	if (pipEl) {
-		pipEl.textContent = statusInfo.pip;
-		pipEl.setAttribute("data-state", statusInfo.state);
-	}
+	const pipEl = findField(containerEl, "pip");
+	if (pipEl) paintPip(pipEl, pipState);
 
-	const statusWordEl = field(containerEl, "status-word");
+	const statusWordEl = findField(containerEl, "status-word");
 	if (statusWordEl) {
-		statusWordEl.textContent = statusInfo.word;
+		statusWordEl.textContent = word;
 	}
 
-	showOptional(null, field(containerEl, "call-name"), callMeta?.callName);
+	showOptional(null, findField(containerEl, "call-name"), callMeta?.callName);
 
 	showOptional(
-		field(containerEl, "sep-retry"),
-		field(containerEl, "retry"),
+		findField(containerEl, "sep-retry"),
+		findField(containerEl, "retry"),
 		callMeta?.retryCount && callMeta.retryCount > 0
-			? `retry ${callMeta.retryCount}/${callMeta.retryMax ?? 3}`
+			? `retry ${callMeta.retryCount}/${callMeta.retryMax ?? PENDING_CALL_RETRY_MAX}`
 			: undefined,
 	);
 
 	showOptional(
-		field(containerEl, "sep-elapsed"),
-		field(containerEl, "elapsed"),
+		findField(containerEl, "sep-elapsed"),
+		findField(containerEl, "elapsed"),
 		formatElapsed(callMeta?.startedAtMs),
 	);
 
 	showOptional(
-		field(containerEl, "sep-error"),
-		field(containerEl, "last-error"),
+		findField(containerEl, "sep-error"),
+		findField(containerEl, "last-error"),
 		callMeta?.lastError ? `last error: ${callMeta.lastError}` : undefined,
 	);
 }
@@ -98,7 +85,7 @@ function updateElapsedSpan(
 	containerEl: HTMLElement,
 	callMeta?: PendingCallMeta,
 ): void {
-	const elapsedEl = field(containerEl, "elapsed");
+	const elapsedEl = findField(containerEl, "elapsed");
 	if (!elapsedEl) return;
 	const elapsedText = formatElapsed(callMeta?.startedAtMs);
 	if (elapsedText) {

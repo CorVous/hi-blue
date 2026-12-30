@@ -15,8 +15,7 @@ itself fires, never `page.request.*`.
   `?think=0` and `?winImmediately=1`.
 - CI runs one worker with two retries. Locally the `workers` key is left out so
   Playwright picks a count itself. The key is spread in conditionally because
-  `exactOptionalPropertyTypes` rejects `workers: undefined`. `goToGame` spreads
-  `synthesis` the same way.
+  `exactOptionalPropertyTypes` rejects `workers: undefined`.
 - No spec talks to a real model. Every `/v1/chat/completions` call is answered
   by a `page.route` stub.
 
@@ -26,15 +25,21 @@ itself fires, never `page.request.*`.
   `src/spa/views/start.ts` and by nothing else. The dial-up animation is a
   ~327-character `setTimeout` chain that takes about 7s, and 10s or more under
   parallel load. Specs skip it so that they time the thing they are named for
-  and not the animation. `goToGame` adds the flag to any URL it is given.
+  and not the animation. `SKIP_DIALUP_URL` is that address, and `goToGame`
+  adds the flag to any URL it is given.
 - **Route precedence.** Playwright runs the most recently registered route
   first, and `route.fallback()` hands the request to the next one down. Specs
   install the general stub first and then layer a narrow handler on top that
   falls back for everything it does not care about (see
   `bootstrap-recovery`, `persistence-reload`, `witnessed-event-reload`). Calling
-  `stubChatCompletions` again replaces the replies for the same reason. After a
-  `page.reload()`, specs register a fresh stub so that the replies for the
-  restored session are ones the spec controls.
+  `stubChatCompletions` again replaces the replies for the same reason. Routes
+  survive `page.reload()`, so a spec stubs again only when it wants different
+  replies (`witnessed-event-reload` does, to retire its `go` route).
+- **Page errors.** Most specs import `testExpectingNoPageErrors as test`. Its
+  automatic fixture starts collecting before the test body and asserts after it.
+  A test that imports Playwright's own `test` is one that does not make that
+  check: the cap-hit test filters the errors itself, and the `smoke` regression
+  test expects one.
 - **Mention stripping.** `src/spa/views/game.ts` strips the leading `*<name>`
   mention before it renders the player line, so a transcript shows
   `> hello` and never `> *Name hello` (post-#214). `renderedPlayerLine` builds
@@ -50,14 +55,17 @@ itself fires, never `page.request.*`.
 
 ## Helpers (`e2e/helpers/`)
 
-### `stubs.ts`: LLM stubs, storage access, navigation
+`index.ts` re-exports every helper file, so specs import from one place.
+`storage-keys.ts`, `picker-seeds.ts`, `engine-blob.ts` and `vista-geometry.ts`
+have no Playwright import, because unit tests load some of them.
+
+### `stubs.ts`: LLM stubs and request recording
 
 - A request body's `messages[0]` is the system prompt and `messages[1]` the
   user message. A call is JSON mode when `stream === false` or it sets
-  `response_format`. `classifyJsonRequest` tells the new-game callers apart by
-  their user-message preamble: persona synthesis or dual A/B content pack. The
-  game has no single-pack caller any more, so a single-pack preamble falls
-  through to the throw below.
+  `response_format`. `isSynthesisRequest` and `isDualContentPackRequest` tell
+  the new-game callers apart by their user-message preamble. The game has no
+  single-pack caller any more, so a single-pack preamble reaches the throw below.
 - An unrecognised JSON-mode call **throws**. Silently answering it with a
   persona-shaped reply was the bug this helper was written to prevent, so a new
   caller must fail loudly until the stub learns it.
@@ -72,85 +80,101 @@ itself fires, never `page.request.*`.
   painted. The shape mirrors `makeMessageToolCallSseStream` in
   `src/spa/__tests__/game.test.ts`. The SPA paints each message whole, with no
   pacing, so the stub does not throttle.
-- `toolCallSseBody` drives one live action (`go`, `pick_up`) for a chosen
-  Daemon. The parser in `src/spa/streaming.ts` flushes tool calls on
+- `routeChatCompletions(page, matches, answer)` is the one place that routes the
+  endpoint: `answer` handles the requests `matches` accepts, and everything else
+  falls back. `fulfillApiError` and `fulfillSse` build the replies. `sseBody`
+  frames chunks as a stream, and `toolCallSseBody` drives one live action (`go`).
+  The parser in `src/spa/streaming.ts` flushes tool calls on
   `finish_reason: "tool_calls"`, `[DONE]` or the end of the stream.
+- `recordChatRequests(page, matches)` returns an array that fills with matching
+  request bodies. It listens to `request` events, so recording is independent of
+  which stub answers and of the order they were installed in.
 - `isRequestForDaemon` finds a Daemon's request by the identity line of its
   system prompt, `You are the author writing *<name>, a Daemon.`
   (`prompt-builder.ts`).
+- `holdChatCompletions(page, matches, { holdFirst })` layers a route on top
+  of the general stub that parks every request `matches` accepts (only the
+  first `holdFirst` of them, when given) until `release()` is called, then
+  falls back to the stub below. `requestCount()` counts every matching
+  request, held or not, and `firstRequestArrived` resolves when the first one
+  comes in. A hold that is never released is how `start-screen`
+  keeps a generation in flight until a reload aborts it.
+- `releaseAndSettle` releases a hold, waits for the response, then waits a fixed
+  second. It is for specs that guard "nothing happens when the late response
+  arrives", because there is no event for "nothing happened".
+- **Content-pack retry backoff.** The content-pack provider sleeps 1 s and
+  then 2 s between its three attempts (`FIRST_RETRY_BACKOFF_MS`, doubling), so every
+  failed budget used to cost a spec 3 s of real time. Specs that need a
+  budget to fail install `page.clock` before navigating and wait for the
+  recovery UI with `expectVisibleSkippingRetryBackoff`, which fast-forwards
+  the page clock 2 s at a time until the locator is visible. The page's
+  300 s loading timeout stays far out of reach of those steps.
+
+### `game-page.ts`: driving the game
+
 - `goToGame` is the shortcut for specs that are not about the start screen:
-  stub everything, navigate, wait for `#begin`, log in, wait for the game view,
-  and return the handles. Its 10s budgets are enough because the stubs answer
-  instantly. Start-screen specs must drive the start screen themselves.
-  `reachEndgame` builds on it: it opens the game with `?winImmediately=1`,
-  sends one round and waits for `#endgame`.
+  stub everything, navigate, log in, wait for the game view, and return the
+  handles. Its 10 s budgets are enough because the stubs answer instantly.
+  `reachEndgame` builds on it: it opens the game with `?winImmediately=1`, sends
+  one round and waits for `#endgame`.
+- `logIn` takes the two budgets as arguments because specs that log in under a
+  held or failing generation allow more time than `goToGame` does.
+- `reloadWithEditedEngine` is how a spec seeds a state that play cannot reach
+  reliably (a lockout, a nearly spent budget, a moved Daemon): it edits
+  `engine.dat` and reloads, so that the page restores the edited state. The
+  BEGIN save lands just after the game view renders;
+  `waitForActiveSessionEngine` waits for it.
+- `sendMessage` takes the time allowed for `#send` to enable as an argument,
+  because specs differ. `NO_LIMIT_BUT_THE_TEST_TIMEOUT` is for steps that never
+  had a budget of their own: Playwright reads a timeout of 0 as no limit.
 - **Complications are random unless a spec pins them.** A new game draws its
   first complication countdown from [1, 5], so the second round a spec plays
   has about a two-in-five chance of following a complication, and a chat
   lockout on the Daemon the spec addresses next leaves `#send` disabled (a
   lockout lasts 3 to 5 rounds). A spec that plays several rounds, or asserts
   on what a round logged, calls `setComplicationCountdown(page, countdown)`
-  right after `goToGame`: it rewrites the countdown in `engine.dat` and
-  reloads. `COMPLICATION_COUNTDOWN_BEYOND_ANY_SPEC` keeps complications out of
-  the spec altogether; a countdown of 1 fires one in the next round.
-- `holdChatCompletions(page, matches, { holdFirst })` layers a route on top
-  of the general stub that parks every request `matches` accepts (only the
-  first `holdFirst` of them, when given) until `release()` is called, then
-  falls back to the stub below. `requestCount()` counts every matching
-  request, held or not. Specs pass `isDualContentPackRequest` to hold a
-  content-pack generation and `isGameplayRequest` to hold Daemon turns.
-- **Save order.** A save writes `meta.json` first and `engine.dat` last.
-  `waitForRound` polls `meta.json`, so it proves a round was saved but not that
-  the engine state is in. When an assertion needs engine data, wait with
-  `waitForSavedPosition` instead. Its predicate runs inside the page, where
-  Node imports are unavailable, so it inlines the XOR decode from
-  `engine-blob.ts`. Keep the two in step.
-- **`waitForFirstRoundSaved`** polls `meta.round >= 1` for up to `timeoutMs`
-  (15 s by default). Since #173 BEGIN saves `engine.dat` at round 0, so the
-  file's presence no longer means a round finished. The round save runs after the encoder loop has drained every event,
-  which is later than the live transcript fills, so a transcript check is not
-  the signal either.
-- `page.waitForFunction` takes `(pageFunction, arg, options)`. A poll with no
-  argument must pass `undefined` second and `{ timeout }` third: passed second,
-  the object becomes the page function's argument and no timeout applies.
-  `getAiHandles` follows this form.
-- `SealedContentPack.entities` is the flat entity list of session v11 and later,
-  and `obstacleCellsOf` reads obstacles from it alone. The bucketed `obstacles`
-  list of older blobs is gone from the type: every spec seals a fresh session,
-  so the fallback that read it could never run.
-- `readActiveSessionEngine` / `writeActiveSessionEngine` decode and re-seal
-  `engine.dat`; specs that seed a state (a lockout, a lowered budget) go
-  through them instead of inlining the XOR. `SealedEngine` types the fields
-  specs rewrite (`budgets`, `activeComplications`, `isComplete`).
-  `waitForActiveSessionEngine` polls until the BEGIN save has written
-  `engine.dat`, which lands just after the game view renders.
-- **Content-pack retry backoff.** The content-pack provider sleeps 1 s and
-  then 2 s between its three attempts (`BACKOFF_MS_BEFORE_RETRY`), so every
-  failed budget used to cost a spec 3 s of real time. Specs that need a
-  budget to fail install `page.clock` before navigating and wait for the
-  recovery UI with `expectVisibleSkippingRetryBackoff`, which fast-forwards
-  the page clock 2 s at a time until the locator is visible. The page's
-  300 s loading timeout stays far out of reach of those steps.
-- `stubs.ts` re-exports `engine-blob.ts` and `vista-geometry.ts`, so specs
-  import from one place.
+  right after `goToGame`. `COMPLICATION_COUNTDOWN_BEYOND_ANY_SPEC` keeps
+  complications out of the spec altogether; a countdown of 1 fires one in the
+  next round.
+- `playRoundAfterReload` plays one round in a restored session and returns the
+  Daemon requests it sent. It waits for the handles first, because a restored
+  panel gets its `data-ai` after the reload.
 
-### `sessions.ts`: session storage keys
+### `sessions.ts` and `storage-keys.ts`: session storage
 
-`ACTIVE_SESSION_KEY`, `SESSIONS_PREFIX`, `ARCHIVE_PREFIX`, `sessionDir` and
-`sessionFileKey` spell the localStorage layout once. Code inside
-`page.evaluate` runs in the browser and cannot close over them, so helpers
-build the key on the Node side and pass it in as the argument.
-`activeSessionId` / `requireActiveSessionId` read the active pointer,
-`listSessionIds` lists the session (or, with `ARCHIVE_PREFIX`, archive) ids
-in sorted order, `readStoredDaemonLogs` joins every `<aiId>.txt` of a
-session (the cross-tab specs check what a save kept), and `seedOkSession`
-writes the picker's "ok" session under a given id.
+`storage-keys.ts` spells the localStorage layout once. Code inside
+`page.evaluate` runs in the browser and cannot close over it, so helpers build
+the key on the Node side and pass it in as the argument. `sessions.ts` reads and
+writes through those keys, and polls from Node, so no helper repeats decoding
+logic inside the page.
+
+`waitForRound` polls `meta.json`. The round save runs after the encoder loop has
+drained every event, which is later than the live transcript fills, so a
+transcript check is not the signal. Since #173 BEGIN saves `engine.dat` at round
+0, so the file's presence does not mean a round finished either.
+
+### `saved-engine.ts`: reading and editing `engine.dat`
+
+- `SealedEngine` types the fields specs read or rewrite. All of them are
+  required, because every spec seals a fresh session at the live schema.
+- **Save order.** A save writes `meta.json` first and `engine.dat` last. When an
+  assertion needs engine data, wait with `waitForSavedPosition` and not with
+  `waitForRound`.
+
+### `picker.ts`, `vista-listing.ts` and `viewport.ts`
+
+- `picker.ts` opens and closes the sessions picker and finds its rows and their
+  buttons. `loadSeededSession` loads a session written by `seedOkSession`, whose
+  only Daemon is called Red.
+- `expectListingShowsVistaFrom` checks a prompt's last `<what_you_see>` block
+  against the Vista copy: the exact cells, walls outside the room, and none of
+  the orientation vocabulary that ADR 0015 retired.
+- `viewport.ts` holds the phone viewport and the 1px layout tolerance.
 
 ### `engine-blob.ts` and `vista-geometry.ts`: deliberate mirrors
 
 Specs may not import SPA modules, so these two files are copies of production
-code. They are leaf modules with no Playwright import, so unit tests can load
-them.
+code.
 
 - `engine-blob.ts` mirrors `obfuscate` / `deobfuscate` in
   `src/spa/persistence/sealed-blob-codec.ts`. `engine.dat` is XOR-obfuscated
@@ -164,8 +188,6 @@ them.
     Daemons have no orientation.
   - Cell labels mirror `describeSteps` plus `capitalize` in `prompt-builder.ts`.
     Offsets use production's convention: `dx` runs east, `dy` runs north.
-  - `RELATIVE_DIRECTION_WORDS` is not geometry. It is an absence check for the
-    orientation vocabulary that ADR 0015 retired.
 - `src/spa/game/__tests__/e2e-vista-oracle.test.ts` binds the Vista copy to
   production on every `pnpm test`. It walks every room position and the
   one-cell wall ring. A spec can only compare the page with the copy, so a
@@ -184,8 +206,9 @@ so an older stamp is reported as `version-mismatch`, and the row then loses its
 `src/spa/persistence/__tests__/picker-ok-seed.test.ts` binds these bytes to the
 live boundary. It checks that the stamp equals `SESSION_SCHEMA_VERSION`, that
 `deserializeSession` / `getSessionInfo` classify the bytes as `ok`, and it runs
-the same init-script source against a localStorage. After a schema bump, update
-`LIVE_SESSION_SCHEMA_VERSION` and the payload shape here.
+the same init-script source against a localStorage. That is why the seed is a
+script string. After a schema bump, update `LIVE_SESSION_SCHEMA_VERSION` and the
+payload shape here; `persistence-reload` reads the same constant.
 
 ### `start-screen-ready.ts`: `waitForStartScreenReady`
 
@@ -207,14 +230,17 @@ specs that assert on generation failure check `#cap-hit` themselves.
 
 - `getAiHandles` waits up to 30 s for three `article.ai-panel` elements whose
   `data-ai` is set, which happens once persona synthesis lands. It reads each
-  display name from `.panel-name` (`*Name`), and `mention(i)` builds the
-  composer mention. Specs never hard-code handles.
+  display name from `.panel-name` (`*Name`). Specs never hard-code handles.
+  `panelOf` and `transcriptOf` locate a Daemon's panel and transcript.
+- `page.waitForFunction` takes `(pageFunction, arg, options)`. A poll with no
+  argument must pass `undefined` second and `{ timeout }` third: passed second,
+  the object becomes the page function's argument and no timeout applies.
 - `pageerror` events are dispatched asynchronously. An error thrown in a
   microtask or a timer can arrive after the test's last `await`, so a
   synchronous `expect(pageErrors).toEqual([])` misses it.
   `expectNoPageErrors` lets such errors settle for 100 ms before it asserts.
-  Specs collect the errors with `collectPageErrors(page)`, which registers
-  the listener and returns the array it fills.
+  `testExpectingNoPageErrors` runs it for every test that uses it. A spec with a
+  second page collects that page's errors itself with `collectPageErrors`.
   `smoke.spec.ts` checks that the helper catches a late microtask error.
 
 ## What each spec guards
@@ -273,9 +299,9 @@ specs that assert on generation failure check `#cap-hit` themselves.
   typed.
 - **bootstrap-recovery.** The initial bootstrap uses up the content-pack
   provider's `OUTER_ATTEMPT_BUDGET` (3 calls) before the recovery UI appears. Regen
-  starts a fresh budget. The regen test holds the first regeneration call on
-  a promise so the in-flight `toBeDisabled()` check cannot race the attempt
-  settling, then fails that whole second budget (calls 4 to 6) to reach the
+  starts a fresh budget. The regen test holds the regeneration calls with
+  `holdChatCompletions` so the in-flight `toBeDisabled()` check cannot race the
+  attempt settling, then fails that whole second budget (calls 4 to 6) to reach the
   retryable-failure branch; the third budget's first call (call 7) succeeds,
   which is also the regen happy path. The abandon test goes on to log in
   again, so it covers both the `broken` reason and the banner being cleared.
@@ -284,9 +310,8 @@ specs that assert on generation failure check `#cap-hit` themselves.
   shows the recovery UI, handles it, and not the start screen's catch, which
   bounces to start with `reason=broken`.
 - **endgame-choice-safety and bootstrap-session-switch.** What they guard is
-  that nothing happens when a held generation is finally released, and there
-  is no event for "nothing happened". They wait for the released response
-  and then a fixed settle delay before asserting on storage and the view.
+  that nothing happens when a held generation is finally released, so they
+  assert on storage and the view after `releaseAndSettle`.
   The failed-archive tests make `archiveSession` throw by overwriting the
   session's `meta.json` with text that is not JSON. The torn-save tests write
   the session's `saving` marker, the same state an interrupted save leaves.
@@ -320,8 +345,8 @@ specs that assert on generation failure check `#cap-hit` themselves.
     provider-style 429 once and checks that generation retries and
     `#cap-hit` stays hidden, because the proxy now passes upstream 429s
     through.
-  - The refresh-during-generation spec holds generation on a promise that never
-    settles. Reloading aborts the in-flight request, so the test does not
+  - The refresh-during-generation spec holds generation and never releases it.
+    Reloading aborts the in-flight request, so the test does not
     stall. The fast stub is installed before the reload.
 - **sessions-picker.** Schema 11 is the last schema shipped by the released
   `0.0.2-beta.2` and is mapped in `SCHEMA_ARCHIVE_MAP`. A save stamped 11 must
@@ -342,7 +367,9 @@ specs that assert on generation failure check `#cap-hit` themselves.
   - The spec first looks for a direct plan: an actor whose one-step
     destination already lies in another Daemon's Vista. If the layout has
     none, it moves a witness to the cell behind the actor, opposite the step.
-    The destination is then two steps from the witness (`2² = 4 ≤ 4`).
+    The destination is then two steps from the witness (`2² = 4 ≤ 4`). No other
+    Daemon can already stand there: it would see the destination, and the direct
+    search would have found it.
   - The spec reloads before the action round. It was written when each
     `renderGame` entry registered its own input listener: after a fresh new
     game the first entry's closure never got `personaNamesToId`, so

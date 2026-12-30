@@ -1,4 +1,4 @@
-export const ENGINE_OBFUSCATION_KEY = "hi-blue:engine/v1@kJvN3pX8wQmR2sZt";
+const ENGINE_OBFUSCATION_KEY = "hi-blue:engine/v1@kJvN3pX8wQmR2sZt";
 
 export function deobfuscateEngineBlob(blob: string): string {
 	const keyBytes = new TextEncoder().encode(ENGINE_OBFUSCATION_KEY);

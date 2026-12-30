@@ -1,5 +1,7 @@
 import type { GameSession } from "../game/game-session";
 import type { AiId, AiPersona, ConversationEntry } from "../game/types";
+import { errorMessage } from "../llm-errors.js";
+import { createDetails, findField } from "./dom.js";
 import { getMapFocus, setMapFocus } from "./world-map.js";
 
 interface DaemonTurnResult {
@@ -41,7 +43,6 @@ export function recordDaemonSystemPrompt(
 }
 
 export function recordDaemonError(aiId: AiId, error: unknown): void {
-	const text = error instanceof Error ? error.message : String(error);
 	const statusCode =
 		typeof error === "object" &&
 		error !== null &&
@@ -50,7 +51,7 @@ export function recordDaemonError(aiId: AiId, error: unknown): void {
 			? error.status
 			: undefined;
 	daemonErrors.set(aiId, {
-		text,
+		text: errorMessage(error),
 		...(statusCode !== undefined && { statusCode }),
 	});
 }
@@ -66,6 +67,14 @@ const PIP_GLYPHS: Readonly<Record<DaemonFooterPipState, string>> = {
 	"in-flight": "●",
 	errored: "✕",
 };
+
+export function paintPip(
+	pipEl: HTMLElement,
+	state: DaemonFooterPipState,
+): void {
+	pipEl.textContent = PIP_GLYPHS[state];
+	pipEl.dataset.state = state;
+}
 
 const FOOTER_FIELDS: readonly {
 	tag: "span" | "button";
@@ -186,12 +195,8 @@ function createFooterDetails(
 	disclosure: string,
 	summary: string,
 ): HTMLElement {
-	const details = doc.createElement("details");
-	details.className = "dev-footer-details";
+	const details = createDetails(doc, "dev-footer-details", summary);
 	details.setAttribute("data-disclosure", disclosure);
-	const summaryEl = doc.createElement("summary");
-	summaryEl.textContent = summary;
-	details.appendChild(summaryEl);
 	return details;
 }
 
@@ -220,7 +225,6 @@ export function renderDaemonFooter(
 		const details = createFooterDetails(doc, block.disclosure, block.summary);
 		const pre = doc.createElement("pre");
 		pre.setAttribute("data-content", block.disclosure);
-		pre.textContent = "";
 		details.appendChild(pre);
 		footerEl.appendChild(details);
 	}
@@ -245,15 +249,9 @@ export function renderDaemonFooter(
 
 	footerEl.removeAttribute("hidden");
 
-	const focusBtnEl = panelEl.querySelector<HTMLButtonElement>(
-		'[data-field="focus-vista"]',
-	);
-	if (focusBtnEl) {
-		focusBtnEl.addEventListener("click", () => {
-			const current = getMapFocus();
-			setMapFocus(current === aiId ? null : aiId);
-		});
-	}
+	findField(footerEl, "focus-vista")?.addEventListener("click", () => {
+		setMapFocus(getMapFocus() === aiId ? null : aiId);
+	});
 }
 
 export function setDaemonFooterInFlight(
@@ -263,48 +261,29 @@ export function setDaemonFooterInFlight(
 	const footerEl = panelEl.querySelector<HTMLElement>(".dev-daemon-footer");
 	if (!footerEl) return;
 
-	const pipSpan = footerEl.querySelector<HTMLElement>('[data-field="pip"]');
-	if (!pipSpan) return;
-
-	pipSpan.textContent = PIP_GLYPHS[state];
-	pipSpan.dataset.state = state;
+	const pipEl = findField(footerEl, "pip");
+	if (pipEl) paintPip(pipEl, state);
 }
 
 function computeLastRoundTools(
 	conversationLog: ConversationEntry[],
 	aiId: AiId,
 ): string {
-	if (conversationLog.length === 0) return "";
-
-	const NO_ROUND_YET = -1;
-	let lastActiveRound = NO_ROUND_YET;
-	for (const entry of conversationLog) {
-		if (entry.kind === "tool-call" && entry.aiId === aiId) {
-			lastActiveRound = Math.max(lastActiveRound, entry.round);
-		} else if (entry.kind === "message" && entry.from === aiId) {
-			lastActiveRound = Math.max(lastActiveRound, entry.round);
-		}
-	}
-
-	if (lastActiveRound === NO_ROUND_YET) return "";
-
-	const tools: string[] = [];
-	let sentMessageInLastActiveRound = false;
-
-	for (const entry of conversationLog) {
-		if (entry.round === lastActiveRound) {
-			if (entry.kind === "tool-call" && entry.aiId === aiId) {
-				tools.push(entry.toolName);
-			} else if (entry.kind === "message" && entry.from === aiId) {
-				sentMessageInLastActiveRound = true;
-			}
-		}
-	}
-
-	if (sentMessageInLastActiveRound) {
+	const ownEntries = conversationLog.filter(
+		(entry) =>
+			(entry.kind === "tool-call" && entry.aiId === aiId) ||
+			(entry.kind === "message" && entry.from === aiId),
+	);
+	const lastActiveRound = Math.max(...ownEntries.map((entry) => entry.round));
+	const lastRoundEntries = ownEntries.filter(
+		(entry) => entry.round === lastActiveRound,
+	);
+	const tools: string[] = lastRoundEntries.flatMap((entry) =>
+		entry.kind === "tool-call" ? [entry.toolName] : [],
+	);
+	if (lastRoundEntries.some((entry) => entry.kind === "message")) {
 		tools.push("message");
 	}
-
 	return tools.join(", ");
 }
 
@@ -381,24 +360,18 @@ function refreshFooterSummary(
 	const state = session.getState();
 	const doc = footerEl.ownerDocument;
 
-	const toolsSpan = footerEl.querySelector<HTMLElement>(
-		'[data-field="last-tools"]',
-	);
+	const toolsSpan = findField(footerEl, "last-tools");
 	if (toolsSpan) {
 		const conversationLog = state.conversationLogs[aiId] ?? [];
 		toolsSpan.textContent = computeLastRoundTools(conversationLog, aiId);
 	}
 
-	const llmSpan = footerEl.querySelector<HTMLElement>(
-		'[data-field="llm-line"]',
-	);
+	const llmSpan = findField(footerEl, "llm-line");
 	if (llmSpan) {
 		llmSpan.textContent = computeLlmLine(aiId);
 	}
 
-	const chipsSpan = footerEl.querySelector<HTMLElement>(
-		'[data-field="complication-chips"]',
-	);
+	const chipsSpan = findField(footerEl, "complication-chips");
 	if (chipsSpan) {
 		const newChips = buildComplicationChips(doc, aiId, session);
 		chipsSpan.replaceChildren(...newChips);

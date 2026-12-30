@@ -14,6 +14,12 @@ fail() {
   exit 1
 }
 
+fail_with_log() {
+  cat "$1" >&2
+  shift
+  fail "$@"
+}
+
 RESTORE_FROM="${PLAYTEST_RESTORE:-}"
 if [ "${1:-}" = "--resume" ]; then
   RESTORE_FROM="${2:-}"
@@ -51,16 +57,17 @@ WORKER_BASE_URL="$PLAYTEST_ORIGIN" nohup pnpm exec wrangler dev --local --ip 127
   >>"$WRANGLER_LOG" 2>&1 &
 echo $! > "$WRANGLER_PID_FILE"
 
+worker_responds() {
+  curl -sS -o /dev/null -w "%{http_code}" "$PLAYTEST_ORIGIN/" 2>/dev/null | grep -qE '^(2|3|4)'
+}
+
 echo "[start.sh] waiting for worker to come up..." >&2
 for _ in $(seq 1 120); do
-  if curl -sS -o /dev/null -w "%{http_code}" "$PLAYTEST_ORIGIN/" 2>/dev/null | grep -qE '^(2|3|4)'; then
-    break
-  fi
+  worker_responds && break
   sleep 0.5
 done
-if ! curl -sS -o /dev/null -w "%{http_code}" "$PLAYTEST_ORIGIN/" 2>/dev/null | grep -qE '^(2|3|4)'; then
-  cat "$WRANGLER_LOG" >&2 || true
-  fail "wrangler dev did not come up on port $PORT within 60s"
+if ! worker_responds; then
+  fail_with_log "$WRANGLER_LOG" "wrangler dev did not come up on port $PORT within 60s"
 fi
 
 echo "[start.sh] launching playtest daemon..." >&2
@@ -78,11 +85,9 @@ for _ in $(seq 1 720); do
     exit 0
   fi
   if ! kill -0 "$(cat "$DAEMON_PID_FILE")" 2>/dev/null; then
-    cat "$DAEMON_LOG" >&2 || true
-    fail "playtest daemon exited before becoming ready"
+    fail_with_log "$DAEMON_LOG" "playtest daemon exited before becoming ready"
   fi
   sleep 0.5
 done
 
-cat "$DAEMON_LOG" >&2 || true
-fail "playtest daemon did not become ready within 6 minutes"
+fail_with_log "$DAEMON_LOG" "playtest daemon did not become ready within 6 minutes"

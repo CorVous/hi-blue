@@ -17,18 +17,16 @@ const ROOTS = [
 	"tsconfig.tools.json",
 	"package.json",
 ];
-const JSON_EXTENSIONS = new Set([".json", ".jsonc"]);
-const SCRIPT_EXTENSIONS = new Set([
-	".ts",
-	".mts",
-	".cts",
-	".js",
-	".mjs",
-	".cjs",
-]);
-const SHELL_EXTENSIONS = new Set([".sh"]);
-const STYLE_EXTENSIONS = new Set([".css"]);
-const MARKUP_EXTENSIONS = new Set([".html"]);
+const SCRIPT_KINDS = {
+	".ts": ts.ScriptKind.TS,
+	".mts": ts.ScriptKind.JS,
+	".cts": ts.ScriptKind.JS,
+	".js": ts.ScriptKind.JS,
+	".mjs": ts.ScriptKind.JS,
+	".cjs": ts.ScriptKind.JS,
+	".json": ts.ScriptKind.JSON,
+	".jsonc": ts.ScriptKind.JSON,
+};
 const SKIPPED_DIRECTORIES = new Set(["node_modules", "dist", ".wrangler"]);
 
 const KEPT_DIRECTIVES = [
@@ -47,27 +45,14 @@ const MARKUP_COMMENT_OR_SCRIPT =
 	/(<script\b[^>]*>)([\s\S]*?)<\/script\s*>|(<!--[\s\S]*?-->)/gi;
 const HEREDOC_START = /<<-?\s*(['"]?)\\?([A-Za-z_][A-Za-z0-9_]*)\1/y;
 
-function listFiles(directory) {
-	const found = [];
-	for (const entry of readdirSync(directory)) {
-		if (SKIPPED_DIRECTORIES.has(entry)) continue;
-		const path = join(directory, entry);
-		if (statSync(path).isDirectory()) found.push(...listFiles(path));
-		else found.push(path);
-	}
-	return found;
+function filesUnder(path) {
+	if (!statSync(path).isDirectory()) return [path];
+	return readdirSync(path)
+		.filter((entry) => !SKIPPED_DIRECTORIES.has(entry))
+		.flatMap((entry) => filesUnder(join(path, entry)));
 }
 
-function scriptCommentRanges(path, text) {
-	return commentRangesOfScriptKind(path, text, extname(path));
-}
-
-function commentRangesOfScriptKind(path, text, extension) {
-	const kind = JSON_EXTENSIONS.has(extension)
-		? ts.ScriptKind.JSON
-		: extension.startsWith(".t")
-			? ts.ScriptKind.TS
-			: ts.ScriptKind.JS;
+function scriptCommentRanges(path, text, kind) {
 	const source = ts.createSourceFile(
 		path,
 		text,
@@ -92,31 +77,28 @@ function commentRangesOfScriptKind(path, text, extension) {
 	return [...ranges.values()].sort((a, b) => a.start - b.start);
 }
 
+function matchRange(match) {
+	return { start: match.index, end: match.index + match[0].length };
+}
+
 function styleCommentRanges(text) {
-	const ranges = [];
-	for (const match of text.matchAll(CSS_COMMENT_OUTSIDE_STRINGS)) {
-		if (match[1] === undefined) continue;
-		ranges.push({ start: match.index, end: match.index + match[0].length });
-	}
-	return ranges;
+	return [...text.matchAll(CSS_COMMENT_OUTSIDE_STRINGS)]
+		.filter(([, comment]) => comment !== undefined)
+		.map(matchRange);
 }
 
 function markupCommentRanges(path, text) {
-	const ranges = [];
-	for (const match of text.matchAll(MARKUP_COMMENT_OR_SCRIPT)) {
-		if (match[3] !== undefined) {
-			ranges.push({ start: match.index, end: match.index + match[0].length });
-			continue;
-		}
-		const contentStart = match.index + match[1].length;
-		for (const range of commentRangesOfScriptKind(path, match[2], ".js")) {
-			ranges.push({
-				start: contentStart + range.start,
-				end: contentStart + range.end,
-			});
-		}
-	}
-	return ranges;
+	return [...text.matchAll(MARKUP_COMMENT_OR_SCRIPT)].flatMap((match) => {
+		const [, scriptTag, scriptContent] = match;
+		if (scriptTag === undefined) return [matchRange(match)];
+		const contentStart = match.index + scriptTag.length;
+		return scriptCommentRanges(path, scriptContent, ts.ScriptKind.JS).map(
+			({ start, end }) => ({
+				start: contentStart + start,
+				end: contentStart + end,
+			}),
+		);
+	});
 }
 
 function heredocAt(line, index) {
@@ -127,24 +109,19 @@ function heredocAt(line, index) {
 }
 
 function scanShellLine(line, state) {
-	let open = state.quote;
-	let arithmeticDepth = state.arithmeticDepth;
+	let { quote, arithmeticDepth } = state;
+	let commentAt = -1;
 	const heredocs = [];
-	const result = (commentAt) => ({
-		commentAt,
-		state: { quote: open, arithmeticDepth },
-		heredocs,
-	});
 	for (let i = 0; i < line.length; i++) {
 		const char = line[i];
-		if (open === "'") {
-			if (char === "'") open = null;
+		if (quote === "'") {
+			if (char === "'") quote = null;
 		} else if (char === "\\") {
 			i += 1;
-		} else if (open === '"') {
-			if (char === '"') open = null;
+		} else if (quote === '"') {
+			if (char === '"') quote = null;
 		} else if (char === "'" || char === '"') {
-			open = char;
+			quote = char;
 		} else if (line.startsWith("((", i)) {
 			arithmeticDepth += 1;
 			i += 1;
@@ -156,10 +133,11 @@ function scanShellLine(line, state) {
 			if (heredoc) heredocs.push(heredoc.terminator);
 			i += (heredoc?.length ?? 2) - 1;
 		} else if (char === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
-			return result(i);
+			commentAt = i;
+			break;
 		}
 	}
-	return result(-1);
+	return { commentAt, state: { quote, arithmeticDepth }, heredocs };
 }
 
 function shellCommentRanges(text) {
@@ -191,12 +169,12 @@ function shellCommentRanges(text) {
 
 function commentRanges(path, text) {
 	const extension = extname(path);
-	if (SCRIPT_EXTENSIONS.has(extension) || JSON_EXTENSIONS.has(extension))
-		return scriptCommentRanges(path, text);
-	if (SHELL_EXTENSIONS.has(extension)) return shellCommentRanges(text);
-	if (STYLE_EXTENSIONS.has(extension)) return styleCommentRanges(text);
-	if (MARKUP_EXTENSIONS.has(extension)) return markupCommentRanges(path, text);
-	return null;
+	if (extension in SCRIPT_KINDS)
+		return scriptCommentRanges(path, text, SCRIPT_KINDS[extension]);
+	if (extension === ".sh") return shellCommentRanges(text);
+	if (extension === ".css") return styleCommentRanges(text);
+	if (extension === ".html") return markupCommentRanges(path, text);
+	return [];
 }
 
 function stripRanges(text, ranges) {
@@ -222,15 +200,13 @@ const fix = process.argv.includes("--fix");
 const explicit = process.argv
 	.slice(2)
 	.filter((argument) => !argument.startsWith("--"));
-const expand = (path) =>
-	statSync(path).isDirectory() ? listFiles(path) : [path];
-const files = (explicit.length > 0 ? explicit : ROOTS).flatMap(expand);
+const files = (explicit.length > 0 ? explicit : ROOTS).flatMap(filesUnder);
 
 let violations = 0;
 for (const path of files) {
 	const text = readFileSync(path, "utf8");
 	const ranges = commentRanges(path, text);
-	if (!ranges || ranges.length === 0) continue;
+	if (ranges.length === 0) continue;
 	if (fix) {
 		writeFileSync(path, stripRanges(text, ranges));
 		continue;
@@ -243,7 +219,7 @@ for (const path of files) {
 	}
 }
 
-if (!fix && violations > 0) {
+if (violations > 0) {
 	console.error(
 		`\n${violations} comment(s) found. Run \`node scripts/check-no-comments.mjs --fix\` to remove them.`,
 	);

@@ -1,21 +1,8 @@
+import type { Mock } from "vitest";
+import { ROW_AI_STARTS } from "../../game/__tests__/fixtures/make-game-state";
 import type { ContentPack, ObjectiveType, WorldEntity } from "../../game/types";
 
 export const STATIC_OBJECTIVE_TYPES: ObjectiveType[] = ["carry"];
-
-const AI_STARTS: ContentPack["aiStarts"] = {
-	red: { position: { row: 0, col: 0 } },
-	green: { position: { row: 0, col: 1 } },
-	cyan: { position: { row: 0, col: 2 } },
-};
-
-export const STATIC_CONTENT_PACK_NO_PAIRS: ContentPack = {
-	setting: "abandoned subway station",
-	weather: "",
-	timeOfDay: "",
-	entities: [],
-	wallName: "tunnel wall",
-	aiStarts: AI_STARTS,
-};
 
 const carryPairEntities = (
 	objId: string,
@@ -44,22 +31,24 @@ const carryPairEntities = (
 	},
 ];
 
+export const STATIC_CONTENT_PACK: ContentPack = {
+	setting: "abandoned subway station",
+	weather: "",
+	timeOfDay: "",
+	entities: carryPairEntities(
+		"carry-0-obj",
+		"cracked lantern",
+		"A cracked lantern",
+		"carry-0-space",
+		"maintenance alcove",
+		"A small alcove",
+	),
+	wallName: "tunnel wall",
+	aiStarts: ROW_AI_STARTS,
+};
+
 export const STATIC_CONTENT_PACKS: ContentPack[] = [
-	{
-		setting: "abandoned subway station",
-		weather: "",
-		timeOfDay: "",
-		entities: carryPairEntities(
-			"carry-0-obj",
-			"cracked lantern",
-			"A cracked lantern",
-			"carry-0-space",
-			"maintenance alcove",
-			"A small alcove",
-		),
-		wallName: "tunnel wall",
-		aiStarts: AI_STARTS,
-	},
+	STATIC_CONTENT_PACK,
 	{
 		setting: "sun-baked salt flat",
 		weather: "",
@@ -73,7 +62,7 @@ export const STATIC_CONTENT_PACKS: ContentPack[] = [
 			"A survey marker",
 		),
 		wallName: "salt flat boundary",
-		aiStarts: AI_STARTS,
+		aiStarts: ROW_AI_STARTS,
 	},
 	{
 		setting: "forgotten laboratory",
@@ -88,6 +77,28 @@ export const STATIC_CONTENT_PACKS: ContentPack[] = [
 			"A sample rack",
 		),
 		wallName: "laboratory bulkhead",
-		aiStarts: AI_STARTS,
+		aiStarts: ROW_AI_STARTS,
 	},
 ];
+
+export const STATIC_DUAL_PACKS = {
+	packA: STATIC_CONTENT_PACK,
+	packB: STATIC_CONTENT_PACK,
+	objectiveTypes: STATIC_OBJECTIVE_TYPES,
+};
+
+export const STATIC_GENERATED_PACKS = {
+	packsA: [STATIC_CONTENT_PACK],
+	packsB: [STATIC_CONTENT_PACK],
+	objectiveTypes: STATIC_OBJECTIVE_TYPES,
+};
+
+export function holdContentPacks(generateDualContentPacks: Mock): () => void {
+	let release: () => void = () => undefined;
+	generateDualContentPacks.mockReturnValue(
+		new Promise((resolve) => {
+			release = () => resolve(STATIC_DUAL_PACKS);
+		}),
+	);
+	return release;
+}

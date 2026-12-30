@@ -2,96 +2,64 @@ import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(__dirname, "..");
+import { DIST_DIR, REPO_ROOT } from "./paths.mjs";
 
 const LOCAL_WORKER_BASE_URL = "http://localhost:8787";
 const WORKER_BASE_URL = process.env.WORKER_BASE_URL || LOCAL_WORKER_BASE_URL;
 const IS_DEV_BUILD = WORKER_BASE_URL === LOCAL_WORKER_BASE_URL;
-const DIST_DIR = process.env.SPA_DIST_DIR
-	? path.resolve(process.env.SPA_DIST_DIR)
-	: path.join(root, "dist");
 const ASSETS_DIR = path.join(DIST_DIR, "assets");
 const watchMode = process.argv.includes("--watch");
 
-const COMMIT_SHA = (() => {
+function valueOr(fallback, read) {
 	try {
-		return execSync("git rev-parse --short HEAD", { cwd: root })
-			.toString()
-			.trim();
+		return read();
 	} catch {
-		return "unknown";
+		return fallback;
 	}
-})();
+}
 
-const COMMIT_TIMESTAMP_MS = (() => {
-	try {
-		const seconds = Number.parseInt(
-			execSync("git log -1 --format=%ct HEAD", { cwd: root }).toString().trim(),
-			10,
-		);
-		return Number.isFinite(seconds) ? seconds * 1000 : 0;
-	} catch {
-		return 0;
-	}
-})();
+function git(args, options) {
+	return execSync(`git ${args}`, {
+		cwd: REPO_ROOT,
+		encoding: "utf8",
+		...options,
+	}).trim();
+}
 
-const PKG_VERSION = (() => {
-	try {
-		const raw = JSON.parse(
-			readFileSync(path.join(root, "package.json"), "utf8"),
-		);
-		return typeof raw.version === "string" ? raw.version : "0.0.0";
-	} catch {
-		return "0.0.0";
-	}
-})();
-
-const RELEASE_VERSION_TAGGED_AT_HEAD = (() => {
-	try {
-		const tag = execSync(
-			"git describe --tags --exact-match --match 'v*' HEAD",
-			{ cwd: root, stdio: ["ignore", "pipe", "ignore"] },
-		)
-			.toString()
-			.trim();
-		return tag.replace(/^v/, "");
-	} catch {
-		return null;
-	}
-})();
-
-const LATEST_ANCESTOR_RELEASE_VERSION = (() => {
-	try {
-		const tag = execSync("git describe --tags --abbrev=0 --match 'v*' HEAD", {
-			cwd: root,
+function releaseVersionFromTag(describeMode) {
+	return valueOr(null, () =>
+		git(`describe --tags ${describeMode} --match 'v*' HEAD`, {
 			stdio: ["ignore", "pipe", "ignore"],
-		})
-			.toString()
-			.trim();
-		return tag.replace(/^v/, "");
-	} catch {
-		return null;
-	}
-})();
+		}).replace(/^v/, ""),
+	);
+}
+
+const COMMIT_SHA = valueOr("unknown", () => git("rev-parse --short HEAD"));
+const COMMIT_TIMESTAMP_MS = valueOr(
+	0,
+	() => Number.parseInt(git("log -1 --format=%ct HEAD"), 10) * 1000 || 0,
+);
+const { version: PKG_VERSION = "0.0.0" } = valueOr({}, () =>
+	JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")),
+);
+const RELEASE_VERSION_TAGGED_AT_HEAD = releaseVersionFromTag("--exact-match");
+const LATEST_ANCESTOR_RELEASE_VERSION = releaseVersionFromTag("--abbrev=0");
 
 console.log(
 	`Building SPA with WORKER_BASE_URL=${WORKER_BASE_URL} COMMIT_SHA=${COMMIT_SHA} COMMIT_TIMESTAMP_MS=${COMMIT_TIMESTAMP_MS} VERSION=${PKG_VERSION} RELEASE_VERSION=${RELEASE_VERSION_TAGGED_AT_HEAD} LATEST_RELEASE_VERSION=${LATEST_ANCESTOR_RELEASE_VERSION}`,
 );
 
-await fs.mkdir(ASSETS_DIR, { recursive: true });
-
 async function deleteStaleHashedAssets() {
-	const entries = await fs.readdir(ASSETS_DIR).catch(() => []);
+	const names = await fs.readdir(ASSETS_DIR);
 	await Promise.all(
-		entries.map((name) =>
+		names.map((name) =>
 			fs.rm(path.join(ASSETS_DIR, name), { force: true, recursive: true }),
 		),
 	);
 }
+
+await fs.mkdir(ASSETS_DIR, { recursive: true });
 await deleteStaleHashedAssets();
 
 function reportTemplateFailure(...details) {
@@ -108,14 +76,13 @@ const wireHashedAssetsIntoIndexHtmlPlugin = {
 					reportTemplateFailure("missing metafile in build result");
 					return;
 				}
-				let jsName = null;
-				let cssName = null;
-				for (const outPath of Object.keys(result.metafile.outputs)) {
-					const base = path.basename(outPath);
-					if (base.endsWith(".map")) continue;
-					if (base.endsWith(".js")) jsName = base;
-					else if (base.endsWith(".css")) cssName = base;
-				}
+				const outputNames = Object.keys(result.metafile.outputs).map(
+					(outputPath) => path.basename(outputPath),
+				);
+				const outputEndingWith = (extension) =>
+					outputNames.findLast((name) => name.endsWith(extension)) ?? null;
+				const jsName = outputEndingWith(".js");
+				const cssName = outputEndingWith(".css");
 				if (!jsName || !cssName) {
 					reportTemplateFailure("could not find hashed entry outputs", {
 						jsName,
@@ -124,7 +91,7 @@ const wireHashedAssetsIntoIndexHtmlPlugin = {
 					return;
 				}
 				const src = await fs.readFile(
-					path.join(root, "src/spa/index.html"),
+					path.join(REPO_ROOT, "src/spa/index.html"),
 					"utf8",
 				);
 				const html = src
@@ -139,7 +106,7 @@ const wireHashedAssetsIntoIndexHtmlPlugin = {
 };
 
 const ctx = await esbuild.context({
-	entryPoints: { index: path.join(root, "src/spa/main.ts") },
+	entryPoints: { index: path.join(REPO_ROOT, "src/spa/main.ts") },
 	bundle: true,
 	outdir: ASSETS_DIR,
 	entryNames: "[name]-[hash]",
@@ -156,7 +123,7 @@ const ctx = await esbuild.context({
 		__VERSION__: JSON.stringify(PKG_VERSION),
 		__RELEASE_VERSION__: JSON.stringify(RELEASE_VERSION_TAGGED_AT_HEAD),
 		__LATEST_RELEASE_VERSION__: JSON.stringify(LATEST_ANCESTOR_RELEASE_VERSION),
-		__DEV__: IS_DEV_BUILD ? "true" : "false",
+		__DEV__: JSON.stringify(IS_DEV_BUILD),
 	},
 	plugins: [wireHashedAssetsIntoIndexHtmlPlugin],
 });
@@ -177,7 +144,7 @@ if (watchMode) {
 
 function generateVersionListPage() {
 	try {
-		execSync("node scripts/generate-version-list.mjs", { cwd: root });
+		execSync("node scripts/generate-version-list.mjs", { cwd: REPO_ROOT });
 	} catch (error) {
 		console.warn("Warning: Failed to generate version list:", error.message);
 	}

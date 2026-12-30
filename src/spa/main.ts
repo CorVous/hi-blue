@@ -11,20 +11,16 @@ import {
 	renderApp,
 	setBootReason,
 	setPickerOpen,
-	togglePickerOpen,
 } from "./render-app.js";
 import { renderGame } from "./views/game.js";
 import { renderSessions } from "./views/sessions.js";
 import { renderStart } from "./views/start.js";
 
-function discardOrphanedLegacySave(): void {
-	if (hasLegacySave() && getActiveSessionId() === null) {
-		deleteLegacySaveKey();
-		setBootReason("legacy-save-discarded");
-	}
+const hasOrphanedLegacySave = hasLegacySave() && getActiveSessionId() === null;
+if (hasOrphanedLegacySave) {
+	deleteLegacySaveKey();
+	setBootReason("legacy-save-discarded");
 }
-
-discardOrphanedLegacySave();
 
 registerView("start", renderStart);
 registerView("game", renderGame);
@@ -44,14 +40,10 @@ function renderAppLoggingFailures(root: HTMLElement): void {
 renderAppLoggingFailures(rootEl);
 initByokModal();
 
-const sessionsIconBtn =
-	document.querySelector<HTMLButtonElement>("#sessions-icon");
-if (sessionsIconBtn) {
-	sessionsIconBtn.addEventListener("click", () => {
-		togglePickerOpen();
-		renderAppLoggingFailures(rootEl);
-	});
-}
+document.querySelector("#sessions-icon")?.addEventListener("click", () => {
+	setPickerOpen(!isPickerOpen());
+	renderAppLoggingFailures(rootEl);
+});
 
 function isTypingInVisibleField(target: EventTarget | null): boolean {
 	const isTextField =

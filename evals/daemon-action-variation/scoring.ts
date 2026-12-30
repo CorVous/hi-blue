@@ -1,10 +1,8 @@
-import { ACTION_TOOLS } from "../../src/content/action-preference-bias.js";
-
-export interface CapturedToolCall {
-	id: string;
-	name: string;
-	argumentsJson: string;
-}
+import {
+	ACTION_TOOLS,
+	type ActionTool,
+} from "../../src/content/action-preference-bias.js";
+import type { EmittedToolCall } from "../../src/spa/game/daemon-turn.js";
 
 export interface RepetitionRecord {
 	repetition: number;
@@ -12,12 +10,12 @@ export interface RepetitionRecord {
 	personaLabel: string;
 	temperaments: [string, string];
 	assistantText: string;
-	toolCalls: CapturedToolCall[];
+	toolCalls: EmittedToolCall[];
 	costUsd?: number;
 	error?: string;
 }
 
-type ActionTool = (typeof ACTION_TOOLS)[number];
+type ToolBucket = ActionTool | "message" | "other";
 
 function isActionTool(name: string): name is ActionTool {
 	return (ACTION_TOOLS as readonly string[]).includes(name);
@@ -33,18 +31,15 @@ export interface ScenarioSummary {
 	anyMessageRate: number;
 	parallelRate: number;
 	silenceRate: number;
-	toolCallCounts: Record<ActionTool | "message" | "other", number>;
-	toolCallRates: Record<ActionTool | "message" | "other", number>;
+	toolCallCounts: Record<ToolBucket, number>;
+	toolCallRates: Record<ToolBucket, number>;
 }
 
 export function summarizeScenario(reps: RepetitionRecord[]): ScenarioSummary {
-	if (reps.length === 0) {
-		throw new Error("summarizeScenario: empty repetitions array");
-	}
 	const first = reps[0];
-	if (!first) throw new Error("unreachable");
+	if (!first) throw new Error("summarizeScenario: empty repetitions array");
 
-	const counts: Record<ActionTool | "message" | "other", number> = {
+	const counts: Record<ToolBucket, number> = {
 		go: 0,
 		pick_up: 0,
 		put_down: 0,
@@ -75,7 +70,7 @@ export function summarizeScenario(reps: RepetitionRecord[]): ScenarioSummary {
 	}
 
 	const n = scored.length === 0 ? 1 : scored.length;
-	const rates: Record<ActionTool | "message" | "other", number> = {
+	const rates: Record<ToolBucket, number> = {
 		go: counts.go / n,
 		pick_up: counts.pick_up / n,
 		put_down: counts.put_down / n,
@@ -147,10 +142,4 @@ export function buildRunSummary(
 		},
 		totalCostUsd,
 	};
-}
-
-export { ACTION_TOOLS };
-
-export function wholePercent(x: number): string {
-	return `${Math.round(x * 100)}%`;
 }

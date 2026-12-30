@@ -4,7 +4,6 @@ import {
 	decrementComplicationCountdown,
 	isPlayerChatLockedOut,
 	resolveExpiredChatLockouts,
-	resolveExpiredDirectives,
 	tickComplication,
 } from "./complication-engine";
 import { prepareDaemonTurn, settleDaemonTurn } from "./daemon-turn";
@@ -16,8 +15,8 @@ import {
 	appendPrivateSystemNotice,
 	isDaemonExhausted,
 	isFirstRoundOfRoom,
+	partitionExpired,
 	personaName,
-	resolveToolDisables,
 } from "./engine";
 import type { DiskEntityState } from "./prompt-builder";
 import type {
@@ -32,24 +31,20 @@ import {
 	formatDirectiveExpiry,
 	formatDirectiveRevocation,
 } from "./sysadmin-directive";
-import type {
-	AiId,
-	ComplicationResult,
-	ConversationEntry,
-	GameState,
-	GridPosition,
-	RoundActionRecord,
-	RoundResult,
-	ToolRoundtripMessage,
+import {
+	type AiId,
+	type ComplicationResult,
+	type GameState,
+	type GridPosition,
+	isDirectiveFor,
+	type RoundActionRecord,
+	type RoundResult,
+	type ToolRoundtripMessage,
 } from "./types";
 import { vistaContains } from "./vista-projector";
-import {
-	checkBudgetExhausted,
-	checkConvergenceTier,
-	checkWinCondition,
-} from "./win-condition";
+import { checkConvergenceTier, roundOutcome } from "./win-condition";
 
-export interface RunRoundResult {
+interface RunRoundResult {
 	nextState: GameState;
 	result: RoundResult;
 	toolRoundtrip: Partial<Record<AiId, ToolRoundtripMessage>>;
@@ -57,7 +52,7 @@ export interface RunRoundResult {
 	diskEntities: Partial<Record<AiId, Record<string, DiskEntityState>>>;
 }
 
-export interface RunRoundOptions {
+interface RunRoundOptions {
 	rng?: (() => number) | undefined;
 	initiative?: AiId[] | undefined;
 	priorToolRoundtrip?: Partial<Record<AiId, ToolRoundtripMessage>> | undefined;
@@ -73,11 +68,9 @@ export interface RunRoundOptions {
 const DRIFT_TO_SILENCE_NUDGE =
 	"You produced text but did not emit a tool call, so no one received it. Re-emit your previous reply now as a `message({to: <recipient>, content: ...})` tool call, addressed to whoever you originally intended to speak to.";
 
-interface StreamedTurn {
-	assistantText: string;
-	toolCalls: RoundTurnResult["toolCalls"];
-	costUsd: number | undefined;
-}
+type StreamedTurn = Pick<RoundTurnResult, "assistantText" | "toolCalls"> & {
+	costUsd?: number | undefined;
+};
 
 function driftedToSilence(turn: RoundTurnResult): boolean {
 	return turn.assistantText !== "" && turn.toolCalls.length === 0;
@@ -88,13 +81,7 @@ async function streamTurnWithOffTheRecordRetry(
 	messages: OpenAiMessage[],
 ): Promise<StreamedTurn> {
 	const firstAttempt = await stream(messages);
-	if (!driftedToSilence(firstAttempt)) {
-		return {
-			assistantText: firstAttempt.assistantText,
-			toolCalls: firstAttempt.toolCalls,
-			costUsd: firstAttempt.costUsd,
-		};
-	}
+	if (!driftedToSilence(firstAttempt)) return firstAttempt;
 	const retry = await stream([
 		...messages,
 		{ role: "assistant", content: firstAttempt.assistantText },
@@ -176,27 +163,19 @@ export async function runRound(
 			diskEntities: priorDiskEntities?.[aiId],
 			toolRoundtrip: priorToolRoundtrip?.[aiId],
 		});
-		const { messages, tools } = prepared;
 
-		const {
-			assistantText,
-			toolCalls: providerToolCalls,
-			costUsd,
-		} = await streamTurnWithOffTheRecordRetry(
+		const turn = await streamTurnWithOffTheRecordRetry(
 			(turnMessages) =>
 				provider.streamRound(
 					turnMessages,
-					tools,
+					prepared.tools,
 					onAiDelta ? (text) => onAiDelta(aiId, text) : undefined,
 					aiId,
 					onLifecycle,
 				),
-			messages,
+			prepared.messages,
 		);
-		const settled = settleDaemonTurn(state, prepared, {
-			toolCalls: providerToolCalls,
-			costUsd,
-		});
+		const settled = settleDaemonTurn(state, prepared, turn);
 		state = settled.game;
 		roundActions.push(...settled.records);
 		newDiskSnapshots[aiId] = settled.memory.diskSnapshot;
@@ -205,10 +184,10 @@ export async function runRound(
 			newToolRoundtrip[aiId] = settled.memory.toolRoundtrip;
 		}
 
-		if (settled.passed && assistantText && isDevHost()) {
+		if (settled.passed && turn.assistantText && isDevHost()) {
 			console.log(
 				`[dev] ${aiId} emitted free-form text without a tool call (dropped after retry):`,
-				assistantText,
+				turn.assistantText,
 			);
 		}
 
@@ -218,7 +197,6 @@ export async function runRound(
 	state = advanceRound(state);
 
 	let chatLockoutTriggered: RoundResult["chatLockoutTriggered"] | undefined;
-	let chatLockoutsResolved: AiId[] | undefined;
 
 	state = restoreExpiredToolDisables(state);
 	const { nextState: stateAfterChatLockouts, resolvedAiIds } =
@@ -229,31 +207,38 @@ export async function runRound(
 	const complicationResult = tickComplication(state, rng);
 	if (complicationResult !== null) {
 		const { fired } = complicationResult;
-		if (fired.kind === "sysadmin_directive") {
-			state = issueSysadminDirective(
-				state,
-				complicationResult,
-				fired.target,
-				rng,
-			);
-		} else if (fired.kind === "obstacle_shift") {
-			state = applyComplicationResult(state, complicationResult, rng);
-			state = shiftObstacle(state, fired);
-		} else {
-			state = applyComplicationResult(state, complicationResult, rng);
-			if (fired.kind === "tool_disable") {
+		switch (fired.kind) {
+			case "sysadmin_directive":
+				state = issueSysadminDirective(
+					state,
+					complicationResult,
+					fired.target,
+					rng,
+				);
+				break;
+			case "obstacle_shift":
+				state = applyComplicationResult(state, complicationResult, rng);
+				state = shiftObstacle(state, fired);
+				break;
+			case "tool_disable":
+				state = applyComplicationResult(state, complicationResult, rng);
 				state = appendPrivateSystemNotice(
 					state,
 					fired.target,
 					`Sysadmin: Your ${fired.tool} tool has been disabled.`,
 				);
-			}
-			if (fired.kind === "chat_lockout") {
+				break;
+			case "chat_lockout":
+				state = applyComplicationResult(state, complicationResult, rng);
 				chatLockoutTriggered = {
 					aiId: fired.target,
 					message: unresponsiveLine(state, fired.target),
 				};
-			}
+				break;
+			case "weather_change":
+			case "setting_shift":
+				state = applyComplicationResult(state, complicationResult, rng);
+				break;
 		}
 	} else {
 		state = decrementComplicationCountdown(state);
@@ -263,32 +248,23 @@ export async function runRound(
 	const unlockedAiIds = [...new Set(resolvedAiIds)].filter(
 		(aiId) => !isPlayerChatLockedOut(stateAfterComplication, aiId),
 	);
-	if (unlockedAiIds.length > 0) {
-		chatLockoutsResolved = unlockedAiIds;
-	}
 
 	state = evaluateConvergenceObjectives(
 		state,
 		isFirstRoundOfRoom(game) ? {} : game.personaSpatial,
 	);
 
-	let gameEnded = false;
-	if (checkWinCondition(state.world, state.objectives)) {
-		state = { ...state, isComplete: true, outcome: "win" };
-		gameEnded = true;
-	} else if (
-		checkBudgetExhausted(state.exhausted, Object.keys(state.personas))
-	) {
-		state = { ...state, isComplete: true, outcome: "lose" };
-		gameEnded = true;
-	}
+	const outcome = roundOutcome(state);
+	if (outcome !== undefined) state = { ...state, isComplete: true, outcome };
 
 	const result: RoundResult = {
 		round: state.round,
 		actions: roundActions,
-		gameEnded,
+		gameEnded: outcome !== undefined,
 		...(chatLockoutTriggered !== undefined ? { chatLockoutTriggered } : {}),
-		...(chatLockoutsResolved !== undefined ? { chatLockoutsResolved } : {}),
+		...(unlockedAiIds.length > 0
+			? { chatLockoutsResolved: unlockedAiIds }
+			: {}),
 	};
 
 	return {
@@ -312,9 +288,7 @@ function issueSysadminDirective(
 	state = {
 		...state,
 		activeComplications: state.activeComplications.map((c) =>
-			c.kind === "sysadmin_directive" && c.target === target
-				? { ...c, directive: directiveText }
-				: c,
+			isDirectiveFor(c, target) ? { ...c, directive: directiveText } : c,
 		),
 	};
 	return appendMessage(
@@ -326,9 +300,8 @@ function issueSysadminDirective(
 }
 
 function revokeActiveDirective(game: GameState, target: AiId): GameState {
-	const existing = game.activeComplications.find(
-		(c): c is Extract<typeof c, { kind: "sysadmin_directive" }> =>
-			c.kind === "sysadmin_directive" && c.target === target,
+	const existing = game.activeComplications.find((c) =>
+		isDirectiveFor(c, target),
 	);
 	if (!existing) return game;
 	const state = appendMessage(
@@ -340,7 +313,7 @@ function revokeActiveDirective(game: GameState, target: AiId): GameState {
 	return {
 		...state,
 		activeComplications: state.activeComplications.filter(
-			(c) => !(c.kind === "sysadmin_directive" && c.target === target),
+			(c) => !isDirectiveFor(c, target),
 		),
 	};
 }
@@ -365,26 +338,22 @@ function shiftObstacle(
 	for (const [daemonId, spatial] of Object.entries(state.personaSpatial)) {
 		if (!vistaContains(spatial.position, shift.fromCell)) continue;
 
-		const entry: Extract<
-			ConversationEntry,
-			{ kind: "witnessed-obstacle-shift" }
-		> = {
+		state = appendLogEntry(state, daemonId, {
 			kind: "witnessed-obstacle-shift",
 			round: state.round,
 			obstacleId: shift.obstacleId,
 			fromCell: shift.fromCell,
 			toCell: shift.toCell,
 			flavor: obstacle.shiftFlavor ?? "",
-		};
-		state = appendLogEntry(state, daemonId, entry);
+		});
 	}
 	return state;
 }
 
 function restoreExpiredToolDisables(game: GameState): GameState {
-	const { game: resolvedGame, resolved } = resolveToolDisables(game);
-	let state = resolvedGame;
-	for (const { target, tool } of resolved) {
+	const { game: unexpired, expired } = partitionExpired(game, "tool_disable");
+	let state = unexpired;
+	for (const { target, tool } of expired) {
 		state = appendPrivateSystemNotice(
 			state,
 			target,
@@ -395,9 +364,12 @@ function restoreExpiredToolDisables(game: GameState): GameState {
 }
 
 function expireSysadminDirectives(game: GameState): GameState {
-	const { nextState, resolved } = resolveExpiredDirectives(game);
-	let state = nextState;
-	for (const { target, directive } of resolved) {
+	const { game: unexpired, expired } = partitionExpired(
+		game,
+		"sysadmin_directive",
+	);
+	let state = unexpired;
+	for (const { target, directive } of expired) {
 		state = appendMessage(
 			state,
 			"sysadmin",
@@ -462,18 +434,14 @@ function evaluateConvergenceObjectives(
 			const witnessesCell = vistaContains(spatial.position, spaceCell);
 			if (!isOccupant && !witnessesCell) continue;
 
-			const entry: Extract<
-				ConversationEntry,
-				{ kind: "witnessed-convergence" }
-			> = {
+			state = appendLogEntry(state, daemonId, {
 				kind: "witnessed-convergence",
 				round: state.round,
 				spaceId,
 				tier,
 				flavor: isOccupant ? actorFlavor : witnessFlavor,
 				audience: isOccupant ? "actor" : "witness",
-			};
-			state = appendLogEntry(state, daemonId, entry);
+			});
 		}
 
 		if (convergenceComplete) {

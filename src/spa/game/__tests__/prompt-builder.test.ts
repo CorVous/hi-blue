@@ -1614,7 +1614,7 @@ describe("<whats_new> — Vista perception changes", () => {
 		};
 		const next = buildAiContext(satisfied, "red", {
 			prevDiskSnapshot: snapshot,
-			prevDiskEntities: { switch: { inVista: true, satisfied: false } },
+			prevDiskEntities: { switch: { satisfied: false } },
 		});
 		const stateMsg = next.toCurrentStateUserMessage();
 		expect(stateMsg).toContain("<whats_new>");
@@ -1812,7 +1812,7 @@ describe("buildDiskEntityState", () => {
 		]);
 		const ctx = contextFor(pack);
 		const state = buildDiskEntityState(ctx);
-		expect(state["item-vista"]).toEqual({ inVista: true, satisfied: false });
+		expect(state["item-vista"]).toEqual({ satisfied: false });
 	});
 
 	it("returns item with satisfied state when satisfaction state is satisfied", () => {
@@ -1829,7 +1829,7 @@ describe("buildDiskEntityState", () => {
 		]);
 		const ctx = contextFor(pack);
 		const state = buildDiskEntityState(ctx);
-		expect(state["satisfied-item"]).toEqual({ inVista: true, satisfied: true });
+		expect(state["satisfied-item"]).toEqual({ satisfied: true });
 	});
 
 	it("excludes items held by the actor", () => {
@@ -1873,7 +1873,7 @@ describe("buildDiskEntityState", () => {
 		});
 		const ctx = contextFor(pack);
 		const state = buildDiskEntityState(ctx);
-		expect(state.green).toEqual({ inVista: true, satisfied: false });
+		expect(state.green).toEqual({ satisfied: false });
 	});
 
 	it("includes objective spaces in the Vista", () => {
@@ -1888,7 +1888,7 @@ describe("buildDiskEntityState", () => {
 		]);
 		const ctx = contextFor(pack);
 		const state = buildDiskEntityState(ctx);
-		expect(state.flower_space).toEqual({ inVista: true, satisfied: false });
+		expect(state.flower_space).toEqual({ satisfied: false });
 	});
 });
 
@@ -1946,7 +1946,7 @@ describe("renderPerceptionDelta", () => {
 		]);
 		const ctx = contextFor(pack);
 		const prevEntities = {
-			"departing-item": { inVista: true, satisfied: false },
+			"departing-item": { satisfied: false },
 		};
 		const delta = renderPerceptionDelta(ctx, prevEntities);
 		expect(delta).toContain("Lost from view: Vanishing Item");
@@ -1966,7 +1966,7 @@ describe("renderPerceptionDelta", () => {
 		]);
 		const ctx = contextFor(pack);
 		const prevEntities = {
-			"became-satisfied": { inVista: true, satisfied: false },
+			"became-satisfied": { satisfied: false },
 		};
 		const delta = renderPerceptionDelta(ctx, prevEntities);
 		expect(delta).toContain("Awakening Stone is now Radiant");
@@ -1984,9 +1984,9 @@ describe("renderPerceptionDelta", () => {
 		]);
 		const ctx = contextFor(pack);
 		const prevEntities = {
-			"static-item": { inVista: true, satisfied: false },
-			green: { inVista: true, satisfied: false },
-			cyan: { inVista: true, satisfied: false },
+			"static-item": { satisfied: false },
+			green: { satisfied: false },
+			cyan: { satisfied: false },
 		};
 		const delta = renderPerceptionDelta(ctx, prevEntities);
 		expect(delta).toHaveLength(0);
@@ -2004,9 +2004,9 @@ describe("renderPerceptionDelta", () => {
 		]);
 		const ctx = contextFor(pack);
 		const prevEntities = {
-			"picked-up": { inVista: true, satisfied: false },
-			green: { inVista: true, satisfied: false },
-			cyan: { inVista: true, satisfied: false },
+			"picked-up": { satisfied: false },
+			green: { satisfied: false },
+			cyan: { satisfied: false },
 		};
 		const delta = renderPerceptionDelta(ctx, prevEntities);
 		expect(delta).toHaveLength(0);
@@ -2038,7 +2038,7 @@ describe("renderPerceptionDelta", () => {
 			},
 		});
 		const ctx = contextFor(pack);
-		const prevEntities = { green: { inVista: true, satisfied: false } };
+		const prevEntities = { green: { satisfied: false } };
 		const delta = renderPerceptionDelta(ctx, prevEntities);
 		const greenLine = delta.find((line) => line.includes("*green"));
 		expect(greenLine).toBe("Lost from view: *green");
@@ -2058,8 +2058,8 @@ describe("renderPerceptionDelta", () => {
 		]);
 		const ctx = contextFor(pack);
 		const prevEntities = {
-			gem: { inVista: true, satisfied: false },
-			green: { inVista: true, satisfied: false },
+			gem: { satisfied: false },
+			green: { satisfied: false },
 		};
 		const delta = renderPerceptionDelta(ctx, prevEntities);
 		const transitionLine = delta.find((line) => line.includes("is now"));
@@ -2178,7 +2178,6 @@ describe("objective spaces in the Daemon's own and nearby cells (issue #573)", (
 	it("keeps the own-cell space in view in the disk entity state", () => {
 		const ctx = buildAiContext(makeHollowGame(hollowAt), "red");
 		expect(buildDiskEntityState(ctx)["carry-0-space"]).toEqual({
-			inVista: true,
 			satisfied: false,
 		});
 	});
@@ -2199,7 +2198,6 @@ describe("objective spaces in the Daemon's own and nearby cells (issue #573)", (
 		});
 		const ctx = buildAiContext(makeHollowGame(hollowAt, {}, [twine]), "red");
 		expect(buildDiskEntityState(ctx).twine).toEqual({
-			inVista: true,
 			satisfied: false,
 		});
 		for (const line of renderPerceptionDelta(ctx, {})) {

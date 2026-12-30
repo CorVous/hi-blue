@@ -5,12 +5,12 @@ import type {
 
 export type View = "start" | "game" | "sessions";
 
-export interface CurrentViewInput {
+interface CurrentViewInput {
 	verdict: DispatcherVerdict;
 	pickerOpen: boolean;
 }
 
-export interface CurrentViewResult {
+interface CurrentViewResult {
 	view: View;
 	reason: DispatcherReason | null;
 }

@@ -5,15 +5,18 @@ import {
 	startBootstrap,
 } from "../game/pending-bootstrap.js";
 import { getSpikeRng, setSpikeSeed } from "../game/spike-seed.js";
-import { CapHitError, upstreamMessageOf } from "../llm-client.js";
+import { CapHitError } from "../llm-client.js";
 import { type RenderOpts, renderApp } from "../render-app.js";
 import {
+	type ReasonMessages,
 	renderReasonBanner,
 	VERSION_MISMATCH_MESSAGE,
 } from "./archived-build-link.js";
-import { setHidden, tryFocus, trySetCaret } from "./dom.js";
+import { setHidden, setOutput, tryFocus, trySetCaret } from "./dom.js";
+import { setCapHitHidden, showRouteScreen } from "./route-screens.js";
+import { withUpstreamMessage } from "./status-text.js";
 
-const PERSISTENCE_WARNING_MESSAGES: Record<string, string> = {
+const PERSISTENCE_WARNING_MESSAGES: ReasonMessages = {
 	broken:
 		"Saved game data was unreadable and has been discarded. Starting a new game.",
 	"version-mismatch": VERSION_MISMATCH_MESSAGE,
@@ -39,7 +42,14 @@ const CHAR_WIDTH_PROBE_LENGTH = 200;
 const FALLBACK_CHAR_WIDTH_PX = 8;
 const MIN_LANDSCAPE_COLS = 40;
 
-const DIAL_LINES: ReadonlyArray<{ typed: string; statusHtml: string }> = [
+const TYPING_CURSOR_HTML = '<span class="blinkonly">▍</span>';
+
+interface DialLine {
+	typed: string;
+	statusHtml: string;
+}
+
+const DIAL_LINES: readonly DialLine[] = [
 	{
 		typed: "> initializing modem ........................... ",
 		statusHtml: '<span class="ok">ok</span>',
@@ -65,9 +75,9 @@ const DIAL_LINES: ReadonlyArray<{ typed: string; statusHtml: string }> = [
 	},
 ];
 
-function dialLineHtml(line: { typed: string; statusHtml: string }): string {
-	const endsLine = line.typed.endsWith("\n") || line.statusHtml.includes("\n");
-	return `${line.typed}${line.statusHtml}${endsLine ? "" : "\n"}`;
+function dialLineHtml({ typed, statusHtml }: DialLine): string {
+	const endsLine = typed.endsWith("\n") || statusHtml.includes("\n");
+	return `${typed}${statusHtml}${endsLine ? "" : "\n"}`;
 }
 
 function renderDialTranscriptHtml(): string {
@@ -75,22 +85,11 @@ function renderDialTranscriptHtml(): string {
 }
 
 function prefersReducedMotion(): boolean {
-	if (
-		typeof window === "undefined" ||
-		typeof window.matchMedia !== "function"
-	) {
-		return false;
-	}
 	try {
 		return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 	} catch {
 		return false;
 	}
-}
-
-function shouldSkipAnimation(searchParams: URLSearchParams): boolean {
-	if (searchParams.get("skipDialup") === "1") return true;
-	return prefersReducedMotion();
 }
 
 function setTimeoutUnlessAborted(
@@ -108,43 +107,38 @@ function typeDialUp(
 	signal: AbortSignal,
 	onDone: () => void,
 ): void {
-	let buffer = "";
-	let i = 0;
+	let finishedLinesHtml = "";
+	let lineIdx = 0;
 
-	const next = () => {
-		if (i >= DIAL_LINES.length) {
-			dialEl.innerHTML = buffer;
+	const typeNextLine = () => {
+		const line = DIAL_LINES[lineIdx++];
+		if (!line) {
+			dialEl.innerHTML = finishedLinesHtml;
 			onDone();
 			return;
 		}
-		const line = DIAL_LINES[i++];
-		if (!line) return;
-		const full = line.typed;
-		let charIdx = 0;
-		let prefix = buffer;
-		const tick = () => {
-			if (charIdx < full.length) {
-				prefix += full.charAt(charIdx);
-				charIdx++;
-				dialEl.innerHTML = `${prefix}<span class="blinkonly">▍</span>`;
-				const isIndentedLine = full.startsWith("  ");
-				setTimeoutUnlessAborted(
-					signal,
-					tick,
-					isIndentedLine ? DIAL_CHAR_MS_INDENTED_LINE : DIAL_CHAR_MS,
-				);
-			} else {
-				buffer += dialLineHtml(line);
-				dialEl.innerHTML = `${buffer}<span class="blinkonly">▍</span>`;
-				const pause = full.includes("ringing")
-					? DIAL_PAUSE_AFTER_RINGING_MS
-					: DIAL_PAUSE_AFTER_LINE_MS;
-				setTimeoutUnlessAborted(signal, next, pause);
+		const { typed } = line;
+		const charDelayMs = typed.startsWith("  ")
+			? DIAL_CHAR_MS_INDENTED_LINE
+			: DIAL_CHAR_MS;
+		let typedChars = 0;
+		const typeNextChar = () => {
+			if (typedChars < typed.length) {
+				typedChars++;
+				dialEl.innerHTML = `${finishedLinesHtml}${typed.slice(0, typedChars)}${TYPING_CURSOR_HTML}`;
+				setTimeoutUnlessAborted(signal, typeNextChar, charDelayMs);
+				return;
 			}
+			finishedLinesHtml += dialLineHtml(line);
+			dialEl.innerHTML = `${finishedLinesHtml}${TYPING_CURSOR_HTML}`;
+			const pauseMs = typed.includes("ringing")
+				? DIAL_PAUSE_AFTER_RINGING_MS
+				: DIAL_PAUSE_AFTER_LINE_MS;
+			setTimeoutUnlessAborted(signal, typeNextLine, pauseMs);
 		};
-		tick();
+		typeNextChar();
 	};
-	setTimeoutUnlessAborted(signal, next, DIAL_START_DELAY_MS);
+	setTimeoutUnlessAborted(signal, typeNextLine, DIAL_START_DELAY_MS);
 }
 
 const LANDSCAPE_VARIANTS: ReadonlyArray<readonly [string, string, string]> = [
@@ -157,54 +151,56 @@ const LANDSCAPE_VARIANTS: ReadonlyArray<readonly [string, string, string]> = [
 ];
 const LANDSCAPE_ORDER = [0, 3, 1, 5, 2, 4, 0, 2, 5, 1, 3, 4];
 
-function paintLandscape(keyart: HTMLElement): void {
-	if (!keyart || keyart.offsetParent === null) return;
-	const doc = keyart.ownerDocument;
+const SKY_GLYPHS = [".", "*", ".", "*", ".", "*", "."];
+
+function measureCharWidth(el: HTMLElement): number {
+	const doc = el.ownerDocument;
 	const probe = doc.createElement("span");
-	const cs = doc.defaultView?.getComputedStyle(keyart);
-	if (cs) {
-		probe.style.fontFamily = cs.fontFamily;
-		probe.style.fontSize = cs.fontSize;
-		probe.style.fontWeight = cs.fontWeight;
-	}
-	probe.style.position = "absolute";
-	probe.style.visibility = "hidden";
-	probe.style.whiteSpace = "pre";
+	const { fontFamily, fontSize, fontWeight } = getComputedStyle(el);
+	Object.assign(probe.style, {
+		fontFamily,
+		fontSize,
+		fontWeight,
+		position: "absolute",
+		visibility: "hidden",
+		whiteSpace: "pre",
+	});
 	probe.textContent = "─".repeat(CHAR_WIDTH_PROBE_LENGTH);
 	doc.body.appendChild(probe);
-	const charW =
-		probe.getBoundingClientRect().width / CHAR_WIDTH_PROBE_LENGTH ||
-		FALLBACK_CHAR_WIDTH_PX;
-	doc.body.removeChild(probe);
-	const cols = Math.max(
-		MIN_LANDSCAPE_COLS,
-		Math.floor(keyart.clientWidth / charW) - 1,
-	);
+	const { width } = probe.getBoundingClientRect();
+	probe.remove();
+	return width / CHAR_WIDTH_PROBE_LENGTH || FALLBACK_CHAR_WIDTH_PX;
+}
 
-	const buildLine = (rowIdx: 0 | 1 | 2): string => {
-		let s = "";
-		for (let i = 0; s.length < cols; i++) {
-			const variantIdx = LANDSCAPE_ORDER[i % LANDSCAPE_ORDER.length] ?? 0;
-			s += LANDSCAPE_VARIANTS[variantIdx]?.[rowIdx] ?? "";
-		}
-		return s.slice(0, cols);
-	};
-
+function skyLine(cols: number): string {
 	const sky = Array<string>(cols).fill(" ");
 	sky[0] = "◯";
-	const glyphs = [".", "*", ".", "*", ".", "*", "."];
-	for (let i = 0; i < glyphs.length; i++) {
-		const pos = Math.floor(((i + 1) * cols) / (glyphs.length + 1));
-		const glyph = glyphs[i];
-		if (glyph !== undefined && pos > 2 && pos < cols - 1) sky[pos] = glyph;
-	}
+	SKY_GLYPHS.forEach((glyph, i) => {
+		const pos = Math.floor(((i + 1) * cols) / (SKY_GLYPHS.length + 1));
+		if (pos > 2 && pos < cols - 1) sky[pos] = glyph;
+	});
+	return sky.join("");
+}
 
+function mountainLine(rowIdx: 0 | 1 | 2, cols: number): string {
+	const pattern = LANDSCAPE_ORDER.map(
+		(variantIdx) => LANDSCAPE_VARIANTS[variantIdx]?.[rowIdx] ?? "",
+	).join("");
+	return pattern.repeat(Math.ceil(cols / pattern.length)).slice(0, cols);
+}
+
+function paintLandscape(keyart: HTMLElement): void {
+	if (keyart.offsetParent === null) return;
+	const cols = Math.max(
+		MIN_LANDSCAPE_COLS,
+		Math.floor(keyart.clientWidth / measureCharWidth(keyart)) - 1,
+	);
 	keyart.textContent = [
 		"─".repeat(cols),
-		sky.join(""),
-		buildLine(0),
-		buildLine(1),
-		buildLine(2),
+		skyLine(cols),
+		mountainLine(0, cols),
+		mountainLine(1, cols),
+		mountainLine(2, cols),
 	].join("\n");
 }
 
@@ -236,17 +232,6 @@ function abortPreviousRender(): AbortSignal {
 	return _previousRender.signal;
 }
 
-function bootstrapFailureText(err: unknown): string {
-	const upstreamMessage = upstreamMessageOf(err);
-	return upstreamMessage === null
-		? "> the daemons failed to wake"
-		: `> the daemons failed to wake (${upstreamMessage})`;
-}
-
-function logBootstrapFailure(err: unknown): void {
-	console.error("[start] generation failed", err);
-}
-
 function formatUptime(elapsedMs: number): string {
 	const safe = Math.max(0, Math.floor(elapsedMs / 1000));
 	const days = Math.floor(safe / 86400);
@@ -256,100 +241,127 @@ function formatUptime(elapsedMs: number): string {
 	return `${days}d ${pad(hours)}h ${pad(minutes)}m`;
 }
 
+function startUptimeClock(doc: Document, signal: AbortSignal): void {
+	const uptimeEl = doc.querySelector<HTMLElement>("#login-uptime");
+	if (!uptimeEl || __COMMIT_TIMESTAMP_MS__ <= 0) return;
+	const paintUptime = () => {
+		uptimeEl.textContent = formatUptime(Date.now() - __COMMIT_TIMESTAMP_MS__);
+	};
+	paintUptime();
+	const uptimeInterval = setInterval(paintUptime, UPTIME_REFRESH_MS);
+	signal.addEventListener("abort", () => clearInterval(uptimeInterval));
+}
+
+function clearPassword(pwEl: HTMLInputElement): void {
+	pwEl.value = "";
+	pwEl.dataset.real = "";
+}
+
+function readBootstrapOpts(searchParams: URLSearchParams): BootstrapOpts {
+	const seed = Number(searchParams.get("seed") ?? Number.NaN);
+	if (Number.isFinite(seed)) setSpikeSeed(seed | 0);
+	const personasRng = getSpikeRng("personas");
+	const contentPackRng = getSpikeRng("contentPack");
+	return {
+		...(personasRng && contentPackRng ? { personasRng, contentPackRng } : {}),
+		engagementClauses:
+			searchParams.get("engagementClauses") === ENGAGEMENT_CLAUSES_ON,
+		actionProfiles: searchParams.get("actionProfiles") !== ACTION_PROFILES_OFF,
+	};
+}
+
+function hideBootstrapError(doc: Document): void {
+	setHidden(doc, ["#start-bootstrap-error"], true);
+}
+
+function reportGenerationFailure(
+	doc: Document,
+	bootstrap: PendingBootstrap,
+	err: unknown,
+): void {
+	const superseded = getPendingBootstrap() !== bootstrap;
+	const startVisible =
+		doc.querySelector<HTMLElement>("#start-screen")?.hidden === false;
+	if (superseded || !startVisible) return;
+	if (err instanceof CapHitError) {
+		setCapHitHidden(doc, false);
+		setHidden(doc, ["#start-screen"], true);
+		return;
+	}
+	setOutput(
+		doc,
+		"#start-bootstrap-error-text",
+		withUpstreamMessage("> the daemons failed to wake", err),
+	);
+	setHidden(doc, ["#start-bootstrap-error"], false);
+}
+
+async function watchGeneration(
+	doc: Document,
+	bootstrap: PendingBootstrap,
+): Promise<void> {
+	try {
+		await Promise.all([
+			bootstrap.personasPromise,
+			bootstrap.contentPacksPromise,
+		]);
+	} catch (err) {
+		reportGenerationFailure(doc, bootstrap, err);
+		throw err;
+	}
+}
+
+function restartFailedGeneration(doc: Document, opts: BootstrapOpts): void {
+	hideBootstrapError(doc);
+	watchGeneration(doc, startBootstrap(opts)).catch((err: unknown) => {
+		console.error("[start] generation failed", err);
+	});
+}
+
 export function renderStart(
 	root: HTMLElement,
 	opts?: RenderOpts,
 ): Promise<void> {
 	const doc = root.ownerDocument;
-
-	const startScreenEl = doc.querySelector<HTMLElement>("#start-screen");
-	setHidden(
-		doc,
-		[
-			"#panels",
-			"#composer",
-			"#sessions-screen",
-			"#endgame",
-			"#stage > header",
-			"#topinfo",
-			"#banner",
-		],
-		true,
-	);
-	if (startScreenEl) startScreenEl.hidden = false;
-
+	showRouteScreen(doc, "start");
 	renderReasonBanner(
-		doc,
 		doc.querySelector<HTMLElement>("#persistence-warning"),
-		opts?.reason ?? null,
-		opts?.schemaVersion,
+		opts,
 		PERSISTENCE_WARNING_MESSAGES,
 	);
 
 	const beginBtn = doc.querySelector<HTMLButtonElement>("#begin");
 	if (!beginBtn) return Promise.resolve();
 
+	const signal = abortPreviousRender();
+	const searchParams = new URLSearchParams(location.search);
+	const bootstrapOpts = readBootstrapOpts(searchParams);
 	const dialEl = doc.querySelector<HTMLElement>("#dial");
-	const revealEl = doc.querySelector<HTMLElement>("#login-reveal");
 	const pwEl = doc.querySelector<HTMLInputElement>("#password");
-	const errorEl = doc.querySelector<HTMLElement>("#login-error");
-	const formEl = doc.querySelector<HTMLFormElement>("#login-form");
-	const keyartEl = doc.querySelector<HTMLElement>("#login-keyart");
-
-	const showError = (msg: string) => {
-		if (!errorEl) return;
-		errorEl.textContent = msg;
-		errorEl.removeAttribute("hidden");
-	};
-	const clearError = () => {
-		if (!errorEl) return;
-		errorEl.textContent = "";
-		errorEl.setAttribute("hidden", "");
-	};
 
 	_connectSubmitInFlight = false;
 	beginBtn.disabled = true;
-
 	if (pwEl) {
-		pwEl.value = "";
-		pwEl.dataset.real = "";
+		clearPassword(pwEl);
 		pwEl.disabled = false;
 	}
-	clearError();
-	if (dialEl) dialEl.innerHTML = "";
-	const postlogEl = doc.querySelector<HTMLElement>("#login-postlog");
-	if (postlogEl) postlogEl.innerHTML = "";
-
-	const signal = abortPreviousRender();
-
-	const searchParams = new URLSearchParams(
-		typeof location !== "undefined" ? location.search : "",
-	);
-
-	const skipAnimation = shouldSkipAnimation(searchParams);
+	setOutput(doc, "#login-error", null);
+	hideBootstrapError(doc);
+	dialEl?.replaceChildren();
+	doc.querySelector("#login-postlog")?.replaceChildren();
 
 	const revealLogin = () => {
+		const revealEl = doc.querySelector<HTMLElement>("#login-reveal");
 		if (!revealEl) return;
 		revealEl.hidden = false;
 		beginBtn.disabled = false;
-		const uptimeEl = doc.querySelector<HTMLElement>("#login-uptime");
-		if (uptimeEl && __COMMIT_TIMESTAMP_MS__ > 0) {
-			const tick = () => {
-				uptimeEl.textContent = formatUptime(
-					Date.now() - __COMMIT_TIMESTAMP_MS__,
-				);
-			};
-			tick();
-			const uptimeInterval = setInterval(tick, UPTIME_REFRESH_MS);
-			signal.addEventListener("abort", () => clearInterval(uptimeInterval));
-		}
+		startUptimeClock(doc, signal);
+		const keyartEl = doc.querySelector<HTMLElement>("#login-keyart");
 		if (keyartEl) {
 			paintLandscape(keyartEl);
-			if (typeof window !== "undefined") {
-				window.addEventListener("resize", () => paintLandscape(keyartEl), {
-					signal,
-				});
-			}
+			window.addEventListener("resize", () => paintLandscape(keyartEl), {
+				signal,
+			});
 		}
 		if (pwEl) {
 			attachPasswordMask(pwEl, signal);
@@ -357,130 +369,53 @@ export function renderStart(
 		}
 	};
 
-	if (skipAnimation) {
-		if (dialEl) dialEl.innerHTML = renderDialTranscriptHtml();
-		revealLogin();
-	} else if (dialEl) {
+	const skipAnimation =
+		searchParams.get("skipDialup") === "1" || prefersReducedMotion();
+	if (dialEl && !skipAnimation) {
 		typeDialUp(dialEl, signal, () =>
 			setTimeoutUnlessAborted(signal, revealLogin, REVEAL_LOGIN_AFTER_DIAL_MS),
 		);
 	} else {
+		if (dialEl) dialEl.innerHTML = renderDialTranscriptHtml();
 		revealLogin();
 	}
 
-	const seedRaw = searchParams.get("seed");
-	const seedNum = seedRaw !== null ? Number(seedRaw) : Number.NaN;
-	if (Number.isFinite(seedNum)) {
-		setSpikeSeed(seedNum | 0);
-	}
-
-	const engagementClauses =
-		searchParams.get("engagementClauses") === ENGAGEMENT_CLAUSES_ON;
-	const actionProfilesDisabled =
-		searchParams.get("actionProfiles") === ACTION_PROFILES_OFF;
-
-	const personasRng = getSpikeRng("personas");
-	const contentPackRng = getSpikeRng("contentPack");
-	const bootstrapOpts: BootstrapOpts = {
-		...(personasRng && contentPackRng ? { personasRng, contentPackRng } : {}),
-		...(engagementClauses ? { engagementClauses: true } : {}),
-		...(actionProfilesDisabled ? { actionProfiles: false } : {}),
-	};
-
-	const bootstrapErrorEl = doc.querySelector<HTMLElement>(
-		"#start-bootstrap-error",
-	);
-	const bootstrapErrorTextEl = doc.querySelector<HTMLElement>(
-		"#start-bootstrap-error-text",
-	);
-	const bootstrapRetryBtn = doc.querySelector<HTMLButtonElement>(
-		"#start-bootstrap-retry",
-	);
-	const hideBootstrapError = () => {
-		bootstrapErrorEl?.setAttribute("hidden", "");
-	};
-	const showBootstrapError = (err: unknown) => {
-		if (!bootstrapErrorEl) return;
-		if (bootstrapErrorTextEl) {
-			bootstrapErrorTextEl.textContent = bootstrapFailureText(err);
-		}
-		bootstrapErrorEl.removeAttribute("hidden");
-	};
-	hideBootstrapError();
-
-	const reportGenerationFailure = (
-		bootstrap: PendingBootstrap,
-		err: unknown,
-	): void => {
-		const superseded = getPendingBootstrap() !== bootstrap;
-		const startVisible = startScreenEl ? !startScreenEl.hidden : false;
-		if (superseded || !startVisible) return;
-		if (err instanceof CapHitError) {
-			const capHitEl = doc.querySelector<HTMLElement>("#cap-hit");
-			if (capHitEl) capHitEl.removeAttribute("hidden");
-			if (startScreenEl) startScreenEl.setAttribute("hidden", "");
-		} else {
-			showBootstrapError(err);
-		}
-	};
-
-	const watchGeneration = (bootstrap: PendingBootstrap): Promise<void> =>
-		Promise.all([
-			bootstrap.personasPromise,
-			bootstrap.contentPacksPromise,
-		]).then(
-			() => undefined,
-			(err: unknown) => {
-				reportGenerationFailure(bootstrap, err);
-				throw err;
-			},
-		);
-
-	const restartFailedGeneration = () => {
-		hideBootstrapError();
-		watchGeneration(startBootstrap(bootstrapOpts)).catch(logBootstrapFailure);
-	};
-
-	if (bootstrapRetryBtn) {
-		bootstrapRetryBtn.addEventListener("click", restartFailedGeneration, {
-			signal,
-		});
-	}
-
-	const proceedConnect = () => {
-		if (_connectSubmitInFlight) return;
-		_connectSubmitInFlight = true;
-		beginBtn.disabled = true;
-		if (pwEl) pwEl.disabled = true;
-		clearError();
-		if (getPendingBootstrap()?.status === "failed") restartFailedGeneration();
-		renderApp(root);
-	};
-
-	const handleSubmit = (e?: Event) => {
-		if (e) e.preventDefault();
-		if (beginBtn.disabled) return;
-		if (_connectSubmitInFlight) return;
-		const real = pwEl?.dataset.real ?? "";
-		if (real !== ACCEPTED_PASSWORD) {
-			showError("> access denied — invalid credentials");
+	const handleSubmit = (e: Event) => {
+		e.preventDefault();
+		if (beginBtn.disabled || _connectSubmitInFlight) return;
+		if (pwEl?.dataset.real !== ACCEPTED_PASSWORD) {
+			setOutput(doc, "#login-error", "> access denied — invalid credentials");
 			if (pwEl) {
-				pwEl.value = "";
-				pwEl.dataset.real = "";
+				clearPassword(pwEl);
 				tryFocus(pwEl);
 			}
 			return;
 		}
-		proceedConnect();
+		_connectSubmitInFlight = true;
+		beginBtn.disabled = true;
+		pwEl.disabled = true;
+		setOutput(doc, "#login-error", null);
+		if (getPendingBootstrap()?.status === "failed") {
+			restartFailedGeneration(doc, bootstrapOpts);
+		}
+		renderApp(root);
 	};
-
-	if (formEl) formEl.addEventListener("submit", handleSubmit, { signal });
+	doc
+		.querySelector("#login-form")
+		?.addEventListener("submit", handleSubmit, { signal });
 	beginBtn.addEventListener("click", handleSubmit, { signal });
+	doc
+		.querySelector("#start-bootstrap-retry")
+		?.addEventListener(
+			"click",
+			() => restartFailedGeneration(doc, bootstrapOpts),
+			{ signal },
+		);
 
-	const failedBootstrap = getPendingBootstrap();
-	if (failedBootstrap?.status === "failed") {
-		reportGenerationFailure(failedBootstrap, failedBootstrap.error);
-		return Promise.reject(failedBootstrap.error);
+	const current = getPendingBootstrap();
+	if (current?.status === "failed") {
+		reportGenerationFailure(doc, current, current.error);
+		return Promise.reject(current.error);
 	}
-	return watchGeneration(startBootstrap(bootstrapOpts));
+	return watchGeneration(doc, startBootstrap(bootstrapOpts));
 }

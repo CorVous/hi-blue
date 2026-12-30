@@ -3,6 +3,7 @@ import {
 	splitMentionSegments,
 } from "../game/mention-parser.js";
 import type { AiId, AiPersona, ConversationEntry } from "../game/types";
+import { buildSpan, setCssVariable } from "./dom.js";
 
 export const PLAYER_ID = "blue";
 
@@ -21,22 +22,27 @@ export function transcriptMessageLine(
 		return lineEl;
 	}
 	const persona = personas[aiId];
-	lineEl.appendChild(
-		daemonPrefixSpan(doc, persona?.name ?? aiId, persona?.color),
+	const prefixEl = buildSpan(
+		doc,
+		"msg-prefix",
+		`> *${(persona?.name ?? aiId).toLowerCase()} `,
 	);
+	setCssVariable(prefixEl, "--prefix-color", persona?.color);
+	lineEl.appendChild(prefixEl);
 	appendMentionAwareText(lineEl, `${entry.content}\n`, personas);
 	return lineEl;
 }
 
-export function appendMentionAwareText(
+function appendMentionAwareText(
 	parent: HTMLElement,
 	text: string,
-	personas: Record<string, { name: string; color?: string }>,
+	personas: Record<AiId, AiPersona>,
 	nonMentionClass?: string,
 ): void {
-	const doc = parent.ownerDocument;
 	for (const segment of splitMentionSegments(text, personas)) {
-		parent.appendChild(mentionSegmentNode(doc, segment, nonMentionClass));
+		parent.append(
+			mentionSegmentNode(parent.ownerDocument, segment, nonMentionClass),
+		);
 	}
 }
 
@@ -44,33 +50,13 @@ function mentionSegmentNode(
 	doc: Document,
 	segment: MentionSegment,
 	nonMentionClass: string | undefined,
-): Node {
-	if (segment.kind === "text" && !nonMentionClass) {
-		return doc.createTextNode(segment.text);
-	}
-	const span = doc.createElement("span");
-	span.textContent = segment.text;
+): Node | string {
 	if (segment.kind === "text") {
-		span.className = nonMentionClass ?? "";
-		return span;
+		return nonMentionClass
+			? buildSpan(doc, nonMentionClass, segment.text)
+			: segment.text;
 	}
-	span.className = "msg-mention";
-	if (segment.color) span.style.setProperty("--mention-color", segment.color);
-	return span;
-}
-
-function transcriptName(name: string): string {
-	return name.toLowerCase();
-}
-
-function daemonPrefixSpan(
-	doc: Document,
-	personaName: string,
-	color: string | undefined,
-): HTMLElement {
-	const span = doc.createElement("span");
-	span.className = "msg-prefix";
-	if (color) span.style.setProperty("--prefix-color", color);
-	span.textContent = `> *${transcriptName(personaName)} `;
+	const span = buildSpan(doc, "msg-mention", segment.text);
+	setCssVariable(span, "--mention-color", segment.color);
 	return span;
 }

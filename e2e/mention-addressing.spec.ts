@@ -1,9 +1,11 @@
 import { expect, test } from "@playwright/test";
 import {
-	collectPageErrors,
-	expectNoPageErrors,
 	goToGame,
+	readTranscripts,
 	renderedPlayerLine,
+	sendMessage,
+	testExpectingNoPageErrors,
+	transcriptOf,
 } from "./helpers";
 
 test("the address dropdown is gone and Send stays disabled without a mention", async ({
@@ -18,41 +20,21 @@ test("the address dropdown is gone and Send stays disabled without a mention", a
 	await expect(page.locator("#send")).toBeDisabled();
 });
 
-test("typing '*<ai1> hi' enables Send and submits to that transcript only", async ({
-	page,
-}) => {
-	const pageErrors = collectPageErrors(page);
+testExpectingNoPageErrors(
+	"typing '*<ai1> hi' enables Send and submits to that transcript only",
+	async ({ page }) => {
+		const { ids, names } = await goToGame(page, { sse: ["greetings"] });
 
-	const { ids, names } = await goToGame(page, { sse: ["greetings"] });
+		await sendMessage(page, `*${names[1]} hi`);
 
-	await page.fill("#prompt", `*${names[1]} hi`);
-	await expect(page.locator("#send")).toBeEnabled();
+		await expect(transcriptOf(page, ids[1])).toContainText("greetings", {
+			timeout: 30_000,
+		});
 
-	await page.click("#send");
-
-	await page.waitForFunction(
-		(selector: string) => {
-			const el = document.querySelector(selector);
-			return (el?.textContent ?? "").includes("greetings");
-		},
-		`[data-transcript="${ids[1]}"]`,
-		{ timeout: 30_000 },
-	);
-
-	const addressedTranscript = await page
-		.locator(`[data-transcript="${ids[1]}"]`)
-		.textContent();
-	const otherTranscript0 = await page
-		.locator(`[data-transcript="${ids[0]}"]`)
-		.textContent();
-	const otherTranscript2 = await page
-		.locator(`[data-transcript="${ids[2]}"]`)
-		.textContent();
-
-	const playerLine = renderedPlayerLine("hi");
-	expect(addressedTranscript ?? "").toContain(playerLine);
-	expect(otherTranscript0 ?? "").not.toContain(playerLine);
-	expect(otherTranscript2 ?? "").not.toContain(playerLine);
-
-	await expectNoPageErrors(page, pageErrors);
-});
+		const playerLine = renderedPlayerLine("hi");
+		const transcripts = await readTranscripts(page, ids);
+		expect(transcripts[1]).toContain(playerLine);
+		expect(transcripts[0]).not.toContain(playerLine);
+		expect(transcripts[2]).not.toContain(playerLine);
+	},
+);

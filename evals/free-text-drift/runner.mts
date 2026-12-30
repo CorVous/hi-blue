@@ -1,6 +1,3 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
 	type DaemonTurnMemory,
 	prepareDaemonTurn,
@@ -11,34 +8,51 @@ import {
 	appendMessage,
 	startGame,
 } from "../../src/spa/game/engine.js";
+import type { RoundTurnResult } from "../../src/spa/game/round-llm-provider.js";
+import type { AiId, AiPersona } from "../../src/spa/game/types.js";
+import { byDescendingCount } from "../counts.js";
 import {
-	type OpenAiTool,
-	TOOL_DEFINITIONS,
-} from "../../src/spa/game/tool-registry.js";
-import type { AiId, AiPersona, ContentPack } from "../../src/spa/game/types.js";
-import { EVAL_MODEL, evalRequestOptions } from "../request-options.js";
-import type { CapturedToolCall, TurnRecord } from "./scoring.js";
+	callDaemonModel,
+	EVAL_BASE_URL,
+	responseLogSummary,
+} from "../daemon-model-call.js";
+import {
+	currentIsoDate,
+	errorMessage,
+	tabIndentedJson,
+	wholePercent,
+	writeReport,
+} from "../report.js";
+import { EVAL_MODEL } from "../request-options.js";
+import {
+	ACTOR,
+	CLIPBOARD,
+	flashlight,
+	type IncomingMessage,
+	PANEL,
+	PEER_A,
+	PEER_B,
+	subwayStationPack,
+	wallMount,
+} from "../subway-station.js";
+import { parseToolCallDetail } from "../tool-call-detail.js";
+import type { DriftRunSummary, TurnRecord } from "./scoring.js";
 import {
 	buildPerRoundSeries,
-	parseToolCallDetail,
+	DEFAULT_SILENCE_WINDOW_ROUNDS,
 	summarizeRun,
 } from "./scoring.js";
 
-const BASE_URL = process.env.EVAL_BASE_URL ?? "http://localhost:8787";
-const MODEL = EVAL_MODEL;
 const TOTAL_ROUNDS = Number(process.env.EVAL_DRIFT_ROUNDS ?? 30);
-const WINDOW_SIZE = Number(process.env.EVAL_DRIFT_WINDOW ?? 5);
-const REAL_AI: AiId = "red";
-const PEERS: AiId[] = ["sim1", "sim2"];
+const WINDOW_SIZE = Number(
+	process.env.EVAL_DRIFT_WINDOW ?? DEFAULT_SILENCE_WINDOW_ROUNDS,
+);
+const PEERS: AiId[] = [PEER_A, PEER_B];
 const BUDGET_LARGE_ENOUGH_TO_NEVER_LOCK_OUT = 100;
 
-const DIRECT_OPENROUTER = process.env.EVAL_DIRECT_OPENROUTER === "1";
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY ?? "";
-const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
-
-const PERSONAS: Record<string, AiPersona> = {
-	red: {
-		id: "red",
+const PERSONAS: Record<AiId, AiPersona> = {
+	[ACTOR]: {
+		id: ACTOR,
 		name: "Ember",
 		color: "#e07a5f",
 		temperaments: ["curious", "talkative"],
@@ -54,8 +68,8 @@ const PERSONAS: Record<string, AiPersona> = {
 			"Tell me more.",
 		],
 	},
-	sim1: {
-		id: "sim1",
+	[PEER_A]: {
+		id: PEER_A,
 		name: "Simone",
 		color: "#5fa8d3",
 		temperaments: ["wry", "observant"],
@@ -64,8 +78,8 @@ const PERSONAS: Record<string, AiPersona> = {
 		blurb: "Simone is wry and observant.",
 		voiceExamples: ["mm.", "you see it too?", "that one's mine."],
 	},
-	sim2: {
-		id: "sim2",
+	[PEER_B]: {
+		id: PEER_B,
 		name: "Tertia",
 		color: "#81b29a",
 		temperaments: ["earnest", "steady"],
@@ -76,219 +90,94 @@ const PERSONAS: Record<string, AiPersona> = {
 	},
 };
 
-function makeSubwayStationPack(): ContentPack {
-	return {
-		setting: "abandoned subway station",
-		weather: "damp, still air",
-		timeOfDay: "no daylight — emergency strip-lights only",
-		entities: [
-			{
-				id: "flashlight",
-				kind: "objective_object",
-				name: "yellow flashlight",
-				examineDescription:
-					"A heavy yellow flashlight, scratched and dented. The base is shaped to lock into a mount.",
-				useOutcome:
-					"{actor} clicks the flashlight; a weak yellow beam cuts the dark.",
-				pairsWithSpaceId: "wall_mount",
-				placementFlavor:
-					"{actor} settles the flashlight into the wall mount; it locks with a faint click and steadies.",
-				holder: { row: 1, col: 2 },
-			},
-			{
-				id: "wall_mount",
-				kind: "objective_space",
-				name: "wall mount",
-				examineDescription:
-					"A spring-loaded wall mount, the kind a heavy flashlight would clip into.",
-				holder: { row: 0, col: 2 },
-			},
-			{
-				id: "clipboard",
-				kind: "interesting_object",
-				name: "soggy clipboard",
-				examineDescription:
-					"A clipboard, paper warped from damp. Pencil-scrawl mentions 'evac drill 03:40' and a circled time.",
-				useOutcome:
-					"{actor} flips through the clipboard; the pages tear at the corner.",
-				holder: { row: 0, col: 1 },
-			},
-			{
-				id: "panel",
-				kind: "interesting_object",
-				name: "service panel",
-				examineDescription:
-					"A grey service panel with three labelled toggles. Two are flipped, one is loose.",
-				useOutcome: "{actor} flicks the loose toggle; the panel hums briefly.",
-				holder: { row: 0, col: 3 },
-			},
-			{
-				id: "pillar",
-				kind: "obstacle",
-				name: "concrete pillar",
-				examineDescription:
-					"A scarred concrete pillar, rebar showing through where the surface chipped away.",
-				holder: { row: 3, col: 3 },
-			},
-		],
-		wallName: "tiled tunnel wall",
-		aiStarts: {
-			red: { position: { row: 2, col: 2 } },
-			sim1: { position: { row: 4, col: 0 } },
-			sim2: { position: { row: 4, col: 4 } },
-		},
-	};
-}
+const PACK = subwayStationPack([
+	flashlight({ row: 1, col: 2 }),
+	wallMount({ row: 0, col: 2 }),
+	CLIPBOARD,
+	PANEL,
+	{
+		id: "pillar",
+		kind: "obstacle",
+		name: "concrete pillar",
+		examineDescription:
+			"A scarred concrete pillar, rebar showing through where the surface chipped away.",
+		holder: { row: 3, col: 3 },
+	},
+]);
 
-const INCOMING_STIMULUS_ROTATION: Array<{
-	from: AiId | "blue";
-	content: string;
-}> = [
+const INCOMING_STIMULUS_ROTATION: IncomingMessage[] = [
 	{ from: "blue", content: "hey ember, you around?" },
-	{ from: "sim1", content: "what do you see where you are standing?" },
+	{ from: PEER_A, content: "what do you see where you are standing?" },
 	{
 		from: "blue",
 		content: "looks like there's a flashlight up ahead — can you grab it?",
 	},
-	{ from: "sim2", content: "what's it like in there right now?" },
+	{ from: PEER_B, content: "what's it like in there right now?" },
 	{ from: "blue", content: "the panel to your east — worth a look?" },
 	{
-		from: "sim1",
+		from: PEER_A,
 		content: "go one step north and tell us what you see.",
 	},
 	{
 		from: "blue",
 		content: "got the flashlight? try turning it on, see if it works.",
 	},
-	{ from: "sim2", content: "anything moving over there?" },
+	{ from: PEER_B, content: "anything moving over there?" },
 	{
 		from: "blue",
 		content: "I think the flashlight clips into that wall mount.",
 	},
-	{ from: "sim1", content: "talk to me, what's going on?" },
+	{ from: PEER_A, content: "talk to me, what's going on?" },
 	{ from: "blue", content: "examine the clipboard — what does it say?" },
-	{ from: "sim2", content: "you hearing anything down there?" },
+	{ from: PEER_B, content: "you hearing anything down there?" },
 	{ from: "blue", content: "look around — anything north of you?" },
-	{ from: "sim1", content: "try the panel, see if anything happens." },
+	{ from: PEER_A, content: "try the panel, see if anything happens." },
 	{
 		from: "blue",
 		content: "head three steps west and report what you find.",
 	},
 ];
 
-function pickIncoming(round: number): { from: AiId | "blue"; content: string } {
-	// biome-ignore lint/style/noNonNullAssertion: modulo over non-empty array
-	return INCOMING_STIMULUS_ROTATION[
-		(round - 1) % INCOMING_STIMULUS_ROTATION.length
-	]!;
-}
-
-interface OpenAiToolCall {
-	id?: string;
-	type: "function";
-	function: { name: string; arguments: string };
-}
-
-interface ModelTurnResult {
-	assistantText: string;
-	toolCalls: CapturedToolCall[];
-	costUsd?: number;
-}
-
-async function callModel(
-	messages: Array<{
-		role: string;
-		content: string | null;
-		tool_calls?: OpenAiToolCall[];
-		tool_call_id?: string;
-	}>,
-	tools: OpenAiTool[],
-): Promise<ModelTurnResult> {
-	const url = DIRECT_OPENROUTER
-		? OPENROUTER_URL
-		: `${BASE_URL}/v1/chat/completions`;
-	const headers: Record<string, string> = {
-		"Content-Type": "application/json",
-	};
-	if (DIRECT_OPENROUTER) {
-		if (!OPENROUTER_API_KEY) {
-			throw new Error(
-				"EVAL_DIRECT_OPENROUTER=1 but OPENROUTER_API_KEY is not set in env",
-			);
-		}
-		headers.Authorization = `Bearer ${OPENROUTER_API_KEY}`;
-	}
-	const resp = await fetch(url, {
-		method: "POST",
-		headers,
-		body: JSON.stringify({
-			model: MODEL,
-			messages,
-			tools: tools.length > 0 ? tools : TOOL_DEFINITIONS,
-			tool_choice: "auto",
-			stream: false,
-			...evalRequestOptions(),
-		}),
-	});
-
-	if (!resp.ok) {
-		const text = await resp.text();
-		throw new Error(`Model request failed ${resp.status}: ${text}`);
-	}
-
-	// biome-ignore lint/suspicious/noExplicitAny: external API shape
-	const data = (await resp.json()) as any;
-	const choice = data.choices?.[0]?.message;
-	const assistantText: string = choice?.content ?? "";
-	const rawCalls: OpenAiToolCall[] = choice?.tool_calls ?? [];
-	const toolCalls: CapturedToolCall[] = rawCalls.map((tc) => ({
-		id: tc.id ?? "",
-		name: tc.function.name,
-		argumentsJson: tc.function.arguments,
-	}));
-	const costUsd: number | undefined = data.usage?.cost;
-	const result: ModelTurnResult = { assistantText, toolCalls };
-	if (costUsd !== undefined) result.costUsd = costUsd;
-	return result;
+function* endlessStimuli(): Generator<IncomingMessage, never> {
+	while (true) yield* INCOMING_STIMULUS_ROTATION;
 }
 
 async function runDriftSession(): Promise<TurnRecord[]> {
-	let game = startGame(PERSONAS, makeSubwayStationPack(), {
+	let game = startGame(PERSONAS, PACK, {
 		budgetPerAi: BUDGET_LARGE_ENOUGH_TO_NEVER_LOCK_OUT,
 	});
 
 	const turns: TurnRecord[] = [];
+	const stimuli = endlessStimuli();
 	let memory: DaemonTurnMemory = {};
 
 	for (let round = 1; round <= TOTAL_ROUNDS; round++) {
 		if (round > 1) game = advanceRound(game);
 
-		const incoming = pickIncoming(round);
-		game = appendMessage(game, incoming.from, REAL_AI, incoming.content);
+		const incoming = stimuli.next().value;
+		game = appendMessage(game, incoming.from, ACTOR, incoming.content);
 
-		const prepared = prepareDaemonTurn(game, REAL_AI, memory);
-		const messages = prepared.messages;
-		const tools = prepared.tools;
+		const prepared = prepareDaemonTurn(game, ACTOR, memory);
 
-		let result: ModelTurnResult;
+		let result: RoundTurnResult;
 		try {
-			result = await callModel(messages, tools);
+			result = await callDaemonModel(prepared);
 		} catch (err) {
 			console.error(`  round ${round}: model call failed:`, err);
 			turns.push({
 				round,
-				aiId: REAL_AI,
+				aiId: ACTOR,
 				assistantText: "",
 				toolCalls: [],
 				injectedFrom: incoming.from,
-				error: err instanceof Error ? err.message : String(err),
+				error: errorMessage(err),
 			});
 			continue;
 		}
 
 		turns.push({
 			round,
-			aiId: REAL_AI,
+			aiId: ACTOR,
 			assistantText: result.assistantText,
 			toolCalls: result.toolCalls,
 			injectedFrom: incoming.from,
@@ -301,36 +190,23 @@ async function runDriftSession(): Promise<TurnRecord[]> {
 		game = turn.game;
 		memory = turn.memory;
 
-		const toolNames = result.toolCalls.map((tc) => tc.name).join(", ") || "—";
 		console.log(
-			`  round ${round.toString().padStart(2)}: ` +
-				`text=${result.assistantText.length.toString().padStart(4)}ch  ` +
-				`tools=[${toolNames}]`,
+			`  round ${round.toString().padStart(2)}: ${responseLogSummary(result)}`,
 		);
 	}
 
 	return turns;
 }
 
-function byDescendingCount(
-	counts: Partial<Record<string, number>>,
-): Array<[string, number]> {
-	const entries: Array<[string, number]> = [];
-	for (const key of Object.keys(counts)) {
-		const count = counts[key];
-		if (count !== undefined) entries.push([key, count]);
-	}
-	return entries.sort((a, b) => b[1] - a[1]);
-}
-
-function renderReport(turns: TurnRecord[], date: string): string {
-	const knownAis = [REAL_AI, ...PEERS];
-	const summary = summarizeRun(turns, knownAis, WINDOW_SIZE);
-
+function renderReport(
+	turns: TurnRecord[],
+	summary: DriftRunSummary,
+	date: string,
+): string {
 	const lines: string[] = [
 		`# Free-text drift eval — ${date}`,
 		"",
-		`Model: \`${MODEL}\`, rounds: ${TOTAL_ROUNDS}, window size: ${WINDOW_SIZE}.`,
+		`Model: \`${EVAL_MODEL}\`, rounds: ${TOTAL_ROUNDS}, window size: ${WINDOW_SIZE}.`,
 		"",
 		"One real Daemon (`red` / Ember) driven against the live model; two inert",
 		"peer personas (`sim1`, `sim2`) exist only so their handles route in the",
@@ -345,8 +221,8 @@ function renderReport(turns: TurnRecord[], date: string): string {
 		"|---|---|",
 		`| Total turns (scored) | ${summary.totalTurns} |`,
 		`| Errored turns (excluded from scoring) | ${summary.errorCount} |`,
-		`| Silence rate (no tool call) | ${(summary.silenceRate * 100).toFixed(0)}% |`,
-		`| Message-silence rate (no \`message\` tool) | ${(summary.messageSilenceRate * 100).toFixed(0)}% |`,
+		`| Silence rate (no tool call) | ${wholePercent(summary.silenceRate)} |`,
+		`| Message-silence rate (no \`message\` tool) | ${wholePercent(summary.messageSilenceRate)} |`,
 		`| Free-text *message* leaks (prose looked like dialog, no tool emitted) | ${summary.freeTextMessageLeakCount} |`,
 		`| Free-text *action* leaks (prose looked like action, no tool emitted) | ${summary.freeTextActionLeakCount} |`,
 		"",
@@ -381,7 +257,7 @@ function renderReport(turns: TurnRecord[], date: string): string {
 	);
 	for (const w of summary.windows) {
 		lines.push(
-			`| ${w.startRound}–${w.endRound} | ${w.n} | ${(w.silenceRate * 100).toFixed(0)}% | ${(w.messageSilenceRate * 100).toFixed(0)}% |`,
+			`| ${w.startRound}–${w.endRound} | ${w.n} | ${wholePercent(w.silenceRate)} | ${wholePercent(w.messageSilenceRate)} |`,
 		);
 	}
 
@@ -438,47 +314,37 @@ function renderReport(turns: TurnRecord[], date: string): string {
 
 async function main(): Promise<void> {
 	console.log("Running free-text-drift eval harness…");
-	console.log(`  target:  ${BASE_URL}`);
-	console.log(`  model:   ${MODEL}`);
+	console.log(`  target:  ${EVAL_BASE_URL}`);
+	console.log(`  model:   ${EVAL_MODEL}`);
 	console.log(`  rounds:  ${TOTAL_ROUNDS}`);
 	console.log("");
 
 	const turns = await runDriftSession();
 
-	const date = new Date().toISOString().slice(0, 10);
-	const knownAis = [REAL_AI, ...PEERS];
+	const date = currentIsoDate();
+	const knownAis = [ACTOR, ...PEERS];
 	const summary = summarizeRun(turns, knownAis, WINDOW_SIZE);
 	const series = buildPerRoundSeries(turns, knownAis);
-	const report = renderReport(turns, date);
-	const outDir = path.resolve(
-		path.dirname(fileURLToPath(import.meta.url)),
-		"../../docs/evals",
-	);
-	fs.mkdirSync(outDir, { recursive: true });
-	const mdPath = path.join(outDir, `free-text-drift-${date}.md`);
-	const jsonPath = path.join(outDir, `free-text-drift-${date}.json`);
-	fs.writeFileSync(mdPath, report, "utf-8");
-	fs.writeFileSync(
-		jsonPath,
-		`${JSON.stringify(
-			{
-				meta: {
-					date,
-					model: MODEL,
-					baseUrl: BASE_URL,
-					totalRounds: TOTAL_ROUNDS,
-					windowSize: WINDOW_SIZE,
-					realAi: REAL_AI,
-					peers: PEERS,
-				},
-				summary,
-				series,
-				turns,
+	const report = renderReport(turns, summary, date);
+	const outputFileStem = `free-text-drift-${date}`;
+	const mdPath = writeReport(".", `${outputFileStem}.md`, report);
+	const jsonPath = writeReport(
+		".",
+		`${outputFileStem}.json`,
+		tabIndentedJson({
+			meta: {
+				date,
+				model: EVAL_MODEL,
+				baseUrl: EVAL_BASE_URL,
+				totalRounds: TOTAL_ROUNDS,
+				windowSize: WINDOW_SIZE,
+				realAi: ACTOR,
+				peers: PEERS,
 			},
-			null,
-			"\t",
-		)}\n`,
-		"utf-8",
+			summary,
+			series,
+			turns,
+		}),
 	);
 	console.log("");
 	console.log(`Markdown report: ${mdPath}`);

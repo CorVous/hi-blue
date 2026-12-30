@@ -162,6 +162,15 @@ re-render is a call to `renderApp` from a view.
   classes live in their own module so `streaming.ts` can throw them without
   importing `llm-client.ts`, which imports it. `llm-client.ts` re-exports them.
 
+## JSON narrowing (`json-narrowing.ts`)
+
+`asRecord`, `stringOr` and `numberOr` narrow parsed JSON from `unknown` for the
+LLM client, the SSE parser and the persistence layer. The module imports
+nothing, so any module can use it without an import cycle. `asRecord` accepts
+arrays, and `numberOr` accepts `NaN` and `Infinity` (`JSON.parse` turns `1e999`
+into `Infinity`). A caller that must reject those checks for them itself, as
+the codec does for a daemon's `persona` and the engine's `schemaVersion`.
+
 ## SSE parsing (`streaming.ts`)
 
 - Line endings are normalised (`\r\n` and a bare `\r` become `\n`) before
@@ -327,9 +336,10 @@ affordance such as `?winImmediately=1` would change a later test's round.
 - **Dashes.** Dashed rules use a gradient of 6 px ink and a 3 px gap, which
   matches how `-` renders in JetBrains Mono at 13 px. The native `dashed`
   style gives a 2/2 px stipple.
-- `.banner-blue` is applied again inside `.login-tag b` / `.login-sysinfo b`,
-  because their amber rule has specificity (0,1,1) and beats the single-class
-  rule.
+- `.banner-blue` is applied again for `.login-tag b`, because that amber rule
+  has specificity (0,1,1) and beats the single-class rule.
+- **Colour channels.** Colours that also appear with alpha are defined once as
+  `--*-rgb` channels. The solid colour and every `rgba()` derive from them.
 - **Progressive loading.** `#stage[data-load-state]` has three states:
   - `loading-daemons`: empty frames, disabled composer, red status.
   - `generating-room`: names with braille spinners and a bottom-to-top
@@ -349,6 +359,9 @@ affordance such as `?winImmediately=1` would change a later test's round.
   label on the top edge. The main panel keeps the scrolling transcript and the
   bottom label. Each line is wrapped in `.msg-line` so that strip cards can
   use per-line nowrap with an ellipsis, while desktop inherits `pre-wrap`.
+  Strip-card rules exclude the main panel in their selector, so the main panel
+  keeps its desktop styles and nothing has to be reset. With no Daemon
+  addressed, the first panel is the main one.
 - **Dev strip line wraps.** A nowrap flex row's min-content width is the sum
   of its items. Line 1 holds the randomized setting, weather and time-of-day
   strings, which can exceed the roughly 351 px available at a 375 px
@@ -367,8 +380,25 @@ affordance such as `?winImmediately=1` would change a later test's round.
   to start, so tests seed a session before rendering. Call
   `seedSessionInStub` before `vi.resetModules()`, so the routes import the
   same `session-storage` instance.
-- `makePassSseStream` emits empty content and a usage chunk. The SPA acts
-  only on `message` tool calls, and free-form text would trigger the #254
+- **Tests mount the real page.** `fixtures/index-page.ts` loads the body of
+  `src/spa/index.html`, so the tests cannot drift from the markup the app
+  ships. It also stubs `__COMMIT_SHA__` and `__COMMIT_TIMESTAMP_MS__`, which
+  the BYOK dialog and the login screen read. The page contains the dev
+  inspector's elements, whose pending strip runs an endless interval: with
+  fake timers, use `advanceTimersByTimeAsync`, never `runAllTimersAsync`.
+- **Shared fixtures** live in `fixtures/`: `sse.ts` (SSE events and streamed
+  responses), `session-files.ts` (stored and archived sessions, stale schema
+  versions), `mock-bootstrap.ts` (scripted generation results) and
+  `static-content-packs.ts`. `STATIC_PERSONAS` is the game tests'
+  `TEST_PERSONAS`.
+- `mockBootstrap` replaces the module for later imports. Import error classes
+  such as `CapHitError` from the current module registry (a dynamic import in
+  the test), or `instanceof` checks in the views will not match.
+- `html-raw.d.ts` types Vite's `?raw` import of the page. `stage-layout.test.ts`
+  still reads `styles.css` through `node:fs`, because Vitest returns an empty
+  string for CSS imports, `?raw` included.
+- `passResponse` in `game.test.ts` emits empty content and a usage chunk. The
+  SPA acts only on `message` tool calls, and free-form text would trigger the #254
   retry instead of a pass. The non-zero cost exercises budget deduction.
 - `makeLocalStorageStub` copies its initial data, so tests mutate
   `stub._store`, not the object they passed in.

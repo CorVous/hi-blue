@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -8,14 +8,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
 
 const execFileAsync = promisify(execFile);
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(__dirname, "../..");
+const root = path.resolve(import.meta.dirname, "../..");
 const script = path.join(root, "scripts/check-schema-map.mjs");
 
 const SESSION_CONSTANT = "src/spa/persistence/version-constants.ts";
@@ -41,15 +39,6 @@ function envWithoutAmbientGitPointers(
 	const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
 	for (const key of AMBIENT_GIT_POINTER_VARS) delete env[key];
 	return env;
-}
-
-function git(args: string[], cwd: string): { status: number; stdout: string } {
-	const result = spawnSync("git", args, {
-		cwd,
-		env: envWithoutAmbientGitPointers(),
-		encoding: "utf-8",
-	});
-	return { status: result.status ?? 1, stdout: result.stdout ?? "" };
 }
 
 type ContentOrAbsent = string | null;
@@ -82,14 +71,14 @@ const FIXTURE_COMMIT_IDENTITY = {
 	GIT_COMMITTER_EMAIL: "t@example.com",
 };
 
-async function exitStatusOf(
+async function runIsolated(
 	command: string,
 	args: string[],
 	cwd: string,
 	extraEnv: Record<string, string> = {},
-): Promise<{ status: number; stderr: string }> {
+): Promise<{ status: number; stdout: string; stderr: string }> {
 	try {
-		const { stderr } = await execFileAsync(command, args, {
+		const { stdout, stderr } = await execFileAsync(command, args, {
 			cwd,
 			env: envWithoutAmbientGitPointers({
 				...FIXTURE_COMMIT_IDENTITY,
@@ -97,11 +86,16 @@ async function exitStatusOf(
 			}),
 			encoding: "utf-8",
 		});
-		return { status: 0, stderr };
+		return { status: 0, stdout, stderr };
 	} catch (error) {
-		const failure = error as { code?: unknown; stderr?: string };
+		const failure = error as {
+			code?: unknown;
+			stdout?: string;
+			stderr?: string;
+		};
 		return {
 			status: typeof failure.code === "number" ? failure.code : 1,
+			stdout: failure.stdout ?? "",
 			stderr: failure.stderr ?? "",
 		};
 	}
@@ -110,12 +104,9 @@ async function exitStatusOf(
 async function runScriptWith(
 	changes: FileChange[],
 	{ withOriginMain = true }: { withOriginMain?: boolean } = {},
-): Promise<{
-	status: number;
-	stderr: string;
-}> {
+): Promise<{ status: number; stderr: string }> {
 	const repo = mkdtempSync(path.join(tmpdir(), "schema-map-test-"));
-	const inRepo = (args: string[]) => exitStatusOf("git", args, repo);
+	const inRepo = (args: string[]) => runIsolated("git", args, repo);
 	try {
 		await inRepo(["init", "-q", "-b", "main"]);
 
@@ -132,7 +123,7 @@ async function runScriptWith(
 		await inRepo(["add", "-A"]);
 		await inRepo(["commit", "-q", "--no-gpg-sign", "-m", "change"]);
 
-		return await exitStatusOf("node", [script], repo, {
+		return await runIsolated("node", [script], repo, {
 			GITHUB_BASE_REF: "main",
 		});
 	} finally {
@@ -169,6 +160,46 @@ function archiveMapFile({
 }
 
 const GAME_SAVE_MAP_PREDATING_BUMP = { 3: "0.0.2-beta.1" };
+
+const SESSION_BUMP: FileChange = {
+	path: SESSION_CONSTANT,
+	baseline: sessionConstant(9),
+	head: sessionConstant(10),
+};
+
+const GAME_SAVE_BUMP: FileChange = {
+	path: GAME_SAVE_CONSTANT,
+	baseline: gameSaveConstant(4),
+	head: gameSaveConstant(5),
+};
+
+type ArchiveMapContents = Parameters<typeof archiveMapFile>[0];
+
+function archiveMapChange(
+	baseline: ArchiveMapContents,
+	head: ArchiveMapContents,
+): FileChange {
+	return {
+		path: ARCHIVE_MAP,
+		baseline: archiveMapFile(baseline),
+		head: archiveMapFile(head),
+	};
+}
+
+function sessionMapChange(
+	baseline: ArchiveMapContents,
+	head: ArchiveMapContents,
+): FileChange {
+	return archiveMapChange(
+		{ gameSave: GAME_SAVE_MAP_PREDATING_BUMP, ...baseline },
+		{ gameSave: GAME_SAVE_MAP_PREDATING_BUMP, ...head },
+	);
+}
+
+function codecGaining(declaration: string): FileChange {
+	const baseline = "export function readSealed() {}\n";
+	return { path: SESSION_CODEC, baseline, head: `${baseline}${declaration}\n` };
+}
 
 describe.concurrent("check-schema-map.mjs", () => {
 	it("fails when SESSION_SCHEMA_VERSION bumps without a map entry or migration", async () => {
@@ -218,24 +249,14 @@ describe.concurrent("check-schema-map.mjs", () => {
 
 	it("fails when the only map edit accompanying a bump is a comment naming the map", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
-			{
-				path: ARCHIVE_MAP,
-				baseline: archiveMapFile({
-					session: {},
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-				head: archiveMapFile({
+			SESSION_BUMP,
+			sessionMapChange(
+				{},
+				{
 					leadingComment:
 						"// SCHEMA_ARCHIVE_MAP is documented in AGENTS.md; the bump only refreshed this prose.\n",
-					session: {},
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-			},
+				},
+			),
 		]);
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain("SESSION_SCHEMA_VERSION changed (9 -> 10)");
@@ -245,44 +266,28 @@ describe.concurrent("check-schema-map.mjs", () => {
 
 	it("passes when the map gains a real entry for the superseded version", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
-			{
-				path: ARCHIVE_MAP,
-				baseline: archiveMapFile({
-					session: {},
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-				head: archiveMapFile({
+			SESSION_BUMP,
+			sessionMapChange(
+				{},
+				{
 					session: { 9: "0.0.2-beta.2" },
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-			},
+				},
+			),
 		]);
 		expect(result.status).toBe(0);
 	});
 
 	it("fails when the map only has an entry for some other schema version", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
-			{
-				path: ARCHIVE_MAP,
-				baseline: archiveMapFile({
+			SESSION_BUMP,
+			sessionMapChange(
+				{
 					session: { 8: "0.0.2-beta.1" },
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-				head: archiveMapFile({
+				},
+				{
 					session: { 8: "0.0.2-beta.1" },
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-			},
+				},
+			),
 		]);
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain("SCHEMA_ARCHIVE_MAP has no entry for 9");
@@ -290,22 +295,15 @@ describe.concurrent("check-schema-map.mjs", () => {
 
 	it("fails when the map lists the superseded version without naming a build", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
-			{
-				path: ARCHIVE_MAP,
-				baseline: archiveMapFile({
+			SESSION_BUMP,
+			sessionMapChange(
+				{
 					session: { 9: "0.0.2-beta.2" },
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-				head: archiveMapFile({
+				},
+				{
 					session: { 9: "" },
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-			},
+				},
+			),
 		]);
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain("does not name an archived build");
@@ -313,16 +311,8 @@ describe.concurrent("check-schema-map.mjs", () => {
 
 	it("fails when the new migration starts from a version other than the superseded one", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
-			{
-				path: SESSION_CODEC,
-				baseline: "export function readSealed() {}\n",
-				head: "export function readSealed() {}\nfunction migrateV8ToV9(sealed) { return sealed; }\n",
-			},
+			SESSION_BUMP,
+			codecGaining("function migrateV8ToV9(sealed) { return sealed; }"),
 		]);
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain("superseded schema version 9");
@@ -330,43 +320,23 @@ describe.concurrent("check-schema-map.mjs", () => {
 
 	it("passes when the superseded version is covered by a migration in another file", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
-			{
-				path: SESSION_CODEC,
-				baseline: "export function readSealed() {}\n",
-				head: "export function readSealed() {}\nfunction migrateV9ToV10(sealed) { return sealed; }\n",
-			},
+			SESSION_BUMP,
+			codecGaining("function migrateV9ToV10(sealed) { return sealed; }"),
 		]);
 		expect(result.status).toBe(0);
 	});
 
 	it("passes when the migration is declared as a const arrow function", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
-			{
-				path: SESSION_CODEC,
-				baseline: "export function readSealed() {}\n",
-				head: "export function readSealed() {}\nexport const migrateV9ToV10 = (sealed) => sealed;\n",
-			},
+			SESSION_BUMP,
+			codecGaining("export const migrateV9ToV10 = (sealed) => sealed;"),
 		]);
 		expect(result.status).toBe(0);
 	});
 
 	it("fails when the migration name is only called, never declared", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
+			SESSION_BUMP,
 			{
 				path: SESSION_CODEC,
 				baseline: "export function readSealed() {}\n",
@@ -383,11 +353,7 @@ describe.concurrent("check-schema-map.mjs", () => {
 		"e2e/migrations.spec.ts",
 	])("ignores a migration declared only in the test file %s", async (testFile) => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
+			SESSION_BUMP,
 			{
 				path: testFile,
 				baseline: null,
@@ -400,23 +366,18 @@ describe.concurrent("check-schema-map.mjs", () => {
 
 	it("fails when GAME_SAVE_VERSION bumps with a map comment as the only map edit", async () => {
 		const result = await runScriptWith([
-			{
-				path: GAME_SAVE_CONSTANT,
-				baseline: gameSaveConstant(4),
-				head: gameSaveConstant(5),
-			},
-			{
-				path: ARCHIVE_MAP,
-				baseline: archiveMapFile({
+			GAME_SAVE_BUMP,
+			archiveMapChange(
+				{
 					session: { 11: "0.0.2-beta.2" },
 					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-				head: archiveMapFile({
+				},
+				{
 					leadingComment: "// GAME_SAVE_ARCHIVE_MAP is defined below.\n",
 					session: { 11: "0.0.2-beta.2" },
 					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-			},
+				},
+			),
 		]);
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain("GAME_SAVE_VERSION changed (4 -> 5)");
@@ -426,38 +387,25 @@ describe.concurrent("check-schema-map.mjs", () => {
 
 	it("passes when GAME_SAVE_ARCHIVE_MAP gains a real entry for the superseded version", async () => {
 		const result = await runScriptWith([
-			{
-				path: GAME_SAVE_CONSTANT,
-				baseline: gameSaveConstant(4),
-				head: gameSaveConstant(5),
-			},
-			{
-				path: ARCHIVE_MAP,
-				baseline: archiveMapFile({
+			GAME_SAVE_BUMP,
+			archiveMapChange(
+				{
 					session: { 11: "0.0.2-beta.2" },
 					gameSave: {},
-				}),
-				head: archiveMapFile({
+				},
+				{
 					session: { 11: "0.0.2-beta.2" },
 					gameSave: { 4: "0.0.2-beta.2" },
-				}),
-			},
+				},
+			),
 		]);
 		expect(result.status).toBe(0);
 	});
 
 	it("fails when a GAME_SAVE_VERSION bump adds only a migrate function (no fallback on that axis)", async () => {
 		const result = await runScriptWith([
-			{
-				path: GAME_SAVE_CONSTANT,
-				baseline: gameSaveConstant(4),
-				head: gameSaveConstant(5),
-			},
-			{
-				path: SESSION_CODEC,
-				baseline: "export function readSealed() {}\n",
-				head: "export function readSealed() {}\nfunction migrateV4ToV5(sealed) { return sealed; }\n",
-			},
+			GAME_SAVE_BUMP,
+			codecGaining("function migrateV4ToV5(sealed) { return sealed; }"),
 		]);
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain("has no migrateV* fallback");
@@ -465,24 +413,15 @@ describe.concurrent("check-schema-map.mjs", () => {
 
 	it("passes when both axes bump and both maps gain entries for the superseded versions", async () => {
 		const result = await runScriptWith([
-			{
-				path: SESSION_CONSTANT,
-				baseline: sessionConstant(9),
-				head: sessionConstant(10),
-			},
-			{
-				path: GAME_SAVE_CONSTANT,
-				baseline: gameSaveConstant(4),
-				head: gameSaveConstant(5),
-			},
-			{
-				path: ARCHIVE_MAP,
-				baseline: archiveMapFile({ session: {}, gameSave: {} }),
-				head: archiveMapFile({
+			SESSION_BUMP,
+			GAME_SAVE_BUMP,
+			archiveMapChange(
+				{ session: {}, gameSave: {} },
+				{
 					session: { 9: "0.0.2-beta.2" },
 					gameSave: { 4: "0.0.2-beta.2" },
-				}),
-			},
+				},
+			),
 		]);
 		expect(result.status).toBe(0);
 	});
@@ -494,17 +433,12 @@ describe.concurrent("check-schema-map.mjs", () => {
 				baseline: sessionConstant(9),
 				head: sessionConstant(9),
 			},
-			{
-				path: ARCHIVE_MAP,
-				baseline: archiveMapFile({
-					session: {},
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-				head: archiveMapFile({
+			sessionMapChange(
+				{},
+				{
 					session: { 9: "0.0.2-beta.2" },
-					gameSave: GAME_SAVE_MAP_PREDATING_BUMP,
-				}),
-			},
+				},
+			),
 		]);
 		expect(result.status).toBe(0);
 	});
@@ -522,16 +456,9 @@ describe.concurrent("check-schema-map.mjs", () => {
 	});
 
 	it("fails loudly instead of passing when the base revision cannot be resolved", async () => {
-		const result = await runScriptWith(
-			[
-				{
-					path: SESSION_CONSTANT,
-					baseline: sessionConstant(9),
-					head: sessionConstant(10),
-				},
-			],
-			{ withOriginMain: false },
-		);
+		const result = await runScriptWith([SESSION_BUMP], {
+			withOriginMain: false,
+		});
 		expect(result.status).toBe(1);
 		expect(result.stderr).toContain(
 			"Cannot resolve the base revision origin/main",
@@ -540,26 +467,6 @@ describe.concurrent("check-schema-map.mjs", () => {
 });
 
 describe("spawned-git isolation from an ambient GIT_DIR", () => {
-	function makeProbe(): {
-		repoDotGitDir: string;
-		resolvedGitDir: () => string;
-		cleanup: () => void;
-	} {
-		const repo = mkdtempSync(path.join(tmpdir(), "schema-map-gitdir-"));
-		git(["init", "-q", "-b", "main"], repo);
-		git(["config", "user.email", "t@example.com"], repo);
-		git(["config", "user.name", "T"], repo);
-		git(["commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "x"], repo);
-		return {
-			repoDotGitDir: realpathSync(path.join(repo, ".git")),
-			resolvedGitDir: () =>
-				realpathSync(
-					git(["rev-parse", "--absolute-git-dir"], repo).stdout.trim(),
-				),
-			cleanup: () => rmSync(repo, { recursive: true, force: true }),
-		};
-	}
-
 	it("keeps caller-supplied variables while still scrubbing git pointers", () => {
 		const env = envWithoutAmbientGitPointers({
 			GITHUB_BASE_REF: "main",
@@ -569,20 +476,27 @@ describe("spawned-git isolation from an ambient GIT_DIR", () => {
 		expect(env.GIT_DIR).toBeUndefined();
 	});
 
-	it("resolves the given cwd's repo even when a git hook exports GIT_DIR pointing elsewhere", () => {
-		const probe = makeProbe();
+	it("resolves the given cwd's repo even when a git hook exports GIT_DIR pointing elsewhere", async () => {
+		const repo = mkdtempSync(path.join(tmpdir(), "schema-map-gitdir-"));
 		const original = process.env.GIT_DIR;
 		try {
-			const hookExportedGitDir = path.join(root, ".git");
-			process.env.GIT_DIR = hookExportedGitDir;
-			expect(probe.resolvedGitDir()).toBe(probe.repoDotGitDir);
+			await runIsolated("git", ["init", "-q", "-b", "main"], repo);
+			process.env.GIT_DIR = path.join(root, ".git");
+			const { stdout } = await runIsolated(
+				"git",
+				["rev-parse", "--absolute-git-dir"],
+				repo,
+			);
+			expect(realpathSync(stdout.trim())).toBe(
+				realpathSync(path.join(repo, ".git")),
+			);
 		} finally {
 			if (original === undefined) {
 				delete process.env.GIT_DIR;
 			} else {
 				process.env.GIT_DIR = original;
 			}
-			probe.cleanup();
+			rmSync(repo, { recursive: true, force: true });
 		}
 	});
 });

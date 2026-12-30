@@ -1,62 +1,60 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
-	collectPageErrors,
-	expectNoPageErrors,
+	closePicker,
 	holdChatCompletions,
 	isDualContentPackRequest,
+	OPENROUTER_KEY_STORAGE_KEY,
+	openPicker,
 	reachEndgame,
+	TEST_OPENROUTER_KEY,
+	testExpectingNoPageErrors as test,
+	writeStorageItems,
 } from "./helpers";
 
 async function togglePickerOpenAndClosed(page: Page): Promise<void> {
-	await page.locator("#sessions-icon").click();
-	await expect(page.locator('main[data-view="sessions"]')).toBeAttached();
-	await page.locator("#sessions-icon").click();
-	await expect(page.locator('main[data-view="game"]')).toBeAttached();
+	await openPicker(page);
+	await closePicker(page);
 	await expect(page.locator("#endgame")).toBeVisible();
+}
+
+async function recordDiagnosticsPosts(page: Page): Promise<string[]> {
+	const posts: string[] = [];
+	await page.route("**/diagnostics", async (route, request) => {
+		posts.push(request.postData() ?? "");
+		await route.fulfill({ status: 204, body: "" });
+	});
+	return posts;
 }
 
 test("toggling the picker during a Same daemons generation keeps the choices locked and the status shown", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	await reachEndgame(page);
 	const generation = await holdChatCompletions(page, isDualContentPackRequest);
 
+	const status = page.locator("#endgame-choice-status");
 	await page.locator("#endgame-same-daemons-btn").click();
 	await expect.poll(generation.requestCount).toBeGreaterThan(0);
-	await expect(page.locator("#endgame-choice-status")).toContainText(
-		"spinning up a new room",
-	);
+	await expect(status).toContainText("spinning up a new room");
 
 	await togglePickerOpenAndClosed(page);
 
 	await expect(page.locator("#endgame-same-daemons-btn")).toBeDisabled();
 	await expect(page.locator("#endgame-new-daemons-btn")).toBeDisabled();
-	await expect(page.locator("#endgame-choice-status")).toContainText(
-		"spinning up a new room",
-	);
+	await expect(status).toContainText("spinning up a new room");
 	expect(generation.requestCount()).toBe(1);
 
 	generation.release();
 	await expect(page.locator("#endgame")).toBeHidden({ timeout: 15_000 });
 	await expect(page.locator("#composer")).toBeVisible();
 	expect(generation.requestCount()).toBe(1);
-
-	await expectNoPageErrors(page, pageErrors);
 });
 
 test("a triple-clicked diagnostics submit sends one request", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	await reachEndgame(page);
-	let posts = 0;
-	await page.route("**/diagnostics", async (route) => {
-		posts++;
-		await route.fulfill({ status: 204, body: "" });
-	});
+	const posts = await recordDiagnosticsPosts(page);
 
 	await page.locator("#diagnostics-summary").fill("great");
 	await page.locator("#submit-diagnostics-btn").click({ clickCount: 3 });
@@ -66,22 +64,14 @@ test("a triple-clicked diagnostics submit sends one request", async ({
 	);
 	await expect(page.locator("#submit-diagnostics-btn")).toBeDisabled();
 	await expect(page.locator("#diagnostics-summary")).toBeDisabled();
-	expect(posts).toBe(1);
-
-	await expectNoPageErrors(page, pageErrors);
+	expect(posts).toHaveLength(1);
 });
 
 test("re-entering the same ended game keeps download and diagnostics used", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	await reachEndgame(page);
-	const posts: string[] = [];
-	await page.route("**/diagnostics", async (route, request) => {
-		posts.push(request.postData() ?? "");
-		await route.fulfill({ status: 204, body: "" });
-	});
+	const posts = await recordDiagnosticsPosts(page);
 
 	const download = page.waitForEvent("download");
 	await page.locator("#download-ais-btn").click();
@@ -108,18 +98,14 @@ test("re-entering the same ended game keeps download and diagnostics used", asyn
 	);
 	await expect(page.locator("#download-ais-btn")).toBeDisabled();
 	expect(posts).toHaveLength(1);
-
-	await expectNoPageErrors(page, pageErrors);
 });
 
 test("Continue hides again once the stored OpenRouter key is cleared", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	await reachEndgame(page);
-	await page.evaluate(() => {
-		localStorage.setItem("openrouter_key", "sk-or-test-key");
+	await writeStorageItems(page, {
+		[OPENROUTER_KEY_STORAGE_KEY]: TEST_OPENROUTER_KEY,
 	});
 	await togglePickerOpenAndClosed(page);
 	await expect(page.locator("#endgame-continue-btn")).toBeVisible();
@@ -129,6 +115,4 @@ test("Continue hides again once the stored OpenRouter key is cleared", async ({
 	await expect(page.locator("#byok-dialog")).not.toBeVisible();
 	await togglePickerOpenAndClosed(page);
 	await expect(page.locator("#endgame-continue-btn")).toBeHidden();
-
-	await expectNoPageErrors(page, pageErrors);
 });

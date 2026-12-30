@@ -1,72 +1,56 @@
 import { describe, expect, it } from "vitest";
 import { buildObjectiveRecords } from "../objective-record-builder.js";
-import type { ContentPack, ObjectiveType, WorldEntity } from "../types.js";
-
-function makePack(overrides?: Partial<ContentPack>): ContentPack {
-	return {
-		setting: "test setting",
-		weather: "clear",
-		timeOfDay: "noon",
-		entities: [],
-		wallName: "test wall",
-		aiStarts: {},
-		...overrides,
-	};
-}
+import type { ObjectiveType, WorldEntity } from "../types.js";
+import { makeEntity } from "./fixtures/make-game-state.js";
+import { makeTestPack } from "./fixtures/make-test-pack.js";
 
 function makeCarryEntities(i: number): WorldEntity[] {
 	return [
-		{
-			id: `carry-${i}-obj`,
-			kind: "objective_object",
-			name: `carry object ${i}`,
-			examineDescription: "An object.",
-			holder: { row: 0, col: 0 },
-			pairsWithSpaceId: `carry-${i}-space`,
-		},
-		{
-			id: `carry-${i}-space`,
-			kind: "objective_space",
-			name: `carry space ${i}`,
-			examineDescription: "A space.",
-			holder: { row: 1, col: 0 },
-		},
+		makeEntity(
+			`carry-${i}-obj`,
+			"objective_object",
+			{ row: 0, col: 0 },
+			{ name: `carry object ${i}`, pairsWithSpaceId: `carry-${i}-space` },
+		),
+		makeEntity(
+			`carry-${i}-space`,
+			"objective_space",
+			{ row: 1, col: 0 },
+			{ name: `carry space ${i}` },
+		),
 	];
 }
 
 function makeUseSpaceEntity(i: number): WorldEntity {
-	return {
-		id: `useSpace-${i}-space`,
-		kind: "objective_space",
-		name: `use space ${i}`,
-		examineDescription: "A space to use.",
-		holder: { row: 1, col: 1 },
-	};
+	return makeEntity(
+		`useSpace-${i}-space`,
+		"objective_space",
+		{ row: 1, col: 1 },
+		{ name: `use space ${i}` },
+	);
 }
 
 function makeConvergenceEntity(i: number): WorldEntity {
-	return {
-		id: `convergence-${i}-space`,
-		kind: "objective_space",
-		name: `convergence space ${i}`,
-		examineDescription: "A convergence point.",
-		holder: { row: 2, col: 2 },
-	};
+	return makeEntity(
+		`convergence-${i}-space`,
+		"objective_space",
+		{ row: 2, col: 2 },
+		{ name: `convergence space ${i}` },
+	);
 }
 
 function makeUseItem(i: number): WorldEntity {
-	return {
-		id: `useItem-${i}-item`,
-		kind: "interesting_object",
-		name: `use item ${i}`,
-		examineDescription: "An item to use.",
-		holder: { row: 3, col: 3 },
-	};
+	return makeEntity(
+		`useItem-${i}-item`,
+		"interesting_object",
+		{ row: 3, col: 3 },
+		{ name: `use item ${i}` },
+	);
 }
 
 describe("buildObjectiveRecords — carry type", () => {
 	it("returns a CarryObjective with correct shape", () => {
-		const pack = makePack({ entities: makeCarryEntities(0) });
+		const pack = makeTestPack(makeCarryEntities(0));
 		const objectives = buildObjectiveRecords(["carry"], pack);
 		expect(objectives).toHaveLength(1);
 		const obj = objectives[0];
@@ -82,13 +66,11 @@ describe("buildObjectiveRecords — carry type", () => {
 	});
 
 	it("3-carry → 3 CarryObjectives with ids obj-0, obj-1, obj-2", () => {
-		const pack = makePack({
-			entities: [
-				...makeCarryEntities(0),
-				...makeCarryEntities(1),
-				...makeCarryEntities(2),
-			],
-		});
+		const pack = makeTestPack([
+			...makeCarryEntities(0),
+			...makeCarryEntities(1),
+			...makeCarryEntities(2),
+		]);
 		const objectives = buildObjectiveRecords(["carry", "carry", "carry"], pack);
 		expect(objectives).toHaveLength(3);
 		expect(objectives[0]?.id).toBe("obj-0");
@@ -103,7 +85,7 @@ describe("buildObjectiveRecords — carry type", () => {
 
 describe("buildObjectiveRecords — use_space type", () => {
 	it("returns a UseSpaceObjective with correct shape", () => {
-		const pack = makePack({ entities: [makeUseSpaceEntity(0)] });
+		const pack = makeTestPack([makeUseSpaceEntity(0)]);
 		const objectives = buildObjectiveRecords(["use_space"], pack);
 		expect(objectives).toHaveLength(1);
 		const obj = objectives[0];
@@ -119,7 +101,7 @@ describe("buildObjectiveRecords — use_space type", () => {
 
 describe("buildObjectiveRecords — use_item type", () => {
 	it("returns a UseItemObjective with correct shape", () => {
-		const pack = makePack({ entities: [makeUseItem(0)] });
+		const pack = makeTestPack([makeUseItem(0)]);
 		const objectives = buildObjectiveRecords(["use_item"], pack);
 		expect(objectives).toHaveLength(1);
 		const obj = objectives[0];
@@ -135,7 +117,7 @@ describe("buildObjectiveRecords — use_item type", () => {
 
 describe("buildObjectiveRecords — convergence type", () => {
 	it("returns a ConvergenceObjective with correct shape", () => {
-		const pack = makePack({ entities: [makeConvergenceEntity(0)] });
+		const pack = makeTestPack([makeConvergenceEntity(0)]);
 		const objectives = buildObjectiveRecords(["convergence"], pack);
 		expect(objectives).toHaveLength(1);
 		const obj = objectives[0];
@@ -151,13 +133,11 @@ describe("buildObjectiveRecords — convergence type", () => {
 
 describe("buildObjectiveRecords — mixed types", () => {
 	it("assigns sequential ids obj-0, obj-1, obj-2 in order, all pending", () => {
-		const pack = makePack({
-			entities: [
-				...makeCarryEntities(0),
-				makeUseSpaceEntity(1),
-				makeConvergenceEntity(2),
-			],
-		});
+		const pack = makeTestPack([
+			...makeCarryEntities(0),
+			makeUseSpaceEntity(1),
+			makeConvergenceEntity(2),
+		]);
 		const objectives = buildObjectiveRecords(
 			["carry", "use_space", "convergence"],
 			pack,
@@ -176,7 +156,7 @@ describe("buildObjectiveRecords — missing entity throws", () => {
 		"use_item",
 		"convergence",
 	])("throws if the %s target is not found in pack", (type) => {
-		expect(() => buildObjectiveRecords([type], makePack({}))).toThrow(
+		expect(() => buildObjectiveRecords([type], makeTestPack([]))).toThrow(
 			RangeError,
 		);
 	});
@@ -184,7 +164,7 @@ describe("buildObjectiveRecords — missing entity throws", () => {
 
 describe("buildObjectiveRecords — empty types returns empty array", () => {
 	it("returns [] for empty types", () => {
-		const pack = makePack({});
+		const pack = makeTestPack([]);
 		const objectives = buildObjectiveRecords([], pack);
 		expect(objectives).toEqual([]);
 	});

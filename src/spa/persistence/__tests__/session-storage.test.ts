@@ -3,11 +3,14 @@ import {
 	installLocalStorageStub,
 	type LocalStorageStub,
 } from "../../__tests__/fixtures/local-storage";
+import {
+	storeArchivedSession,
+	withSealedSchemaVersion,
+} from "../../__tests__/fixtures/session-files";
 import { TEST_PERSONAS } from "../../game/__tests__/fixtures/make-game-state.js";
 import { appendBroadcast } from "../../game/engine.js";
 import { lookupArchiveVersion } from "../archive-map.js";
-import { deobfuscate, obfuscate } from "../sealed-blob-codec.js";
-import { serializeSession } from "../session-codec.js";
+import { deobfuscate } from "../sealed-blob-codec.js";
 import {
 	ACTIVE_KEY,
 	ARCHIVE_PREFIX,
@@ -94,9 +97,7 @@ function patchSessionMeta(id: string, patch: Record<string, unknown>): void {
 function stampSchemaVersion(engineKey: string, schemaVersion: number): void {
 	const engineBlob = stub._store[engineKey];
 	if (!engineBlob) throw new Error(`${engineKey} should exist`);
-	const sealed = JSON.parse(deobfuscate(engineBlob));
-	sealed.schemaVersion = schemaVersion;
-	stub._store[engineKey] = obfuscate(JSON.stringify(sealed));
+	stub._store[engineKey] = withSealedSchemaVersion(engineBlob, schemaVersion);
 }
 
 function failWritesEndingWith(
@@ -856,22 +857,8 @@ describe("epoch in active sessions", () => {
 
 const ARCHIVE_ID = "0xARCH";
 
-function seedArchivedSession(epochOverride = 1): void {
-	const now = "2024-01-01T00:00:00.000Z";
-	const files = serializeSession(makeFreshGame(), now, now, epochOverride);
-	const meta = JSON.parse(files.meta) as Record<string, unknown>;
-	meta.readonly = true;
-	meta.lastPlayedAt = now;
-	stub._store[archiveKey(ARCHIVE_ID, "meta.json")] = JSON.stringify(
-		meta,
-		null,
-		2,
-	);
-	for (const [aiId, daemonJson] of Object.entries(files.daemons)) {
-		stub._store[archiveKey(ARCHIVE_ID, `${aiId}.txt`)] = daemonJson;
-	}
-	// biome-ignore lint/style/noNonNullAssertion: serializeSession always returns a non-null engine string
-	stub._store[archiveKey(ARCHIVE_ID, "engine.dat")] = files.engine!;
+function seedArchivedSession(epoch = 1): void {
+	storeArchivedSession(stub, ARCHIVE_ID, makeFreshGame(), epoch);
 }
 
 describe("seedFromArchive", () => {

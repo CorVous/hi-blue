@@ -1,9 +1,10 @@
 import { streamCompletion } from "../llm-client.js";
-import type {
-	LifecyclePhase,
-	OpenAiMessage,
-	RoundLLMProvider,
-	RoundTurnResult,
+import {
+	type LifecyclePhase,
+	lifecycleReporter,
+	type OpenAiMessage,
+	type RoundLLMProvider,
+	type RoundTurnResult,
 } from "./round-llm-provider.js";
 import type { OpenAiTool } from "./tool-registry.js";
 
@@ -21,70 +22,46 @@ export class BrowserLLMProvider implements RoundLLMProvider {
 		daemonId?: string,
 		onLifecycle?: (event: LifecyclePhase) => void,
 	): Promise<RoundTurnResult> {
+		const report = lifecycleReporter(daemonId, onLifecycle);
 		try {
-			const textParts: string[] = [];
-			const toolCalls: RoundTurnResult["toolCalls"] = [];
-			let costUsd: number | undefined;
-			let promptTokens: number | undefined;
-			let completionTokens: number | undefined;
-			let cachedPromptTokens: number | undefined;
+			const result: RoundTurnResult = { assistantText: "", toolCalls: [] };
 			let firstTokenFired = false;
 
-			onLifecycle?.(
-				daemonId ? { phase: "started", daemonId } : { phase: "started" },
-			);
+			report({ phase: "started" });
 
 			await streamCompletion({
 				messages,
 				tools,
 				onDelta: (text) => {
-					textParts.push(text);
+					result.assistantText += text;
 					onDelta?.(text);
 					if (!firstTokenFired) {
 						firstTokenFired = true;
-						onLifecycle?.(
-							daemonId
-								? { phase: "first-token", daemonId }
-								: { phase: "first-token" },
-						);
+						report({ phase: "first-token" });
 					}
 				},
 				onToolCall: (call) => {
-					toolCalls.push(call);
+					result.toolCalls.push(call);
 				},
 				onUsage: (usage) => {
-					if (typeof usage.cost === "number") costUsd = usage.cost;
+					if (typeof usage.cost === "number") result.costUsd = usage.cost;
 					if (typeof usage.prompt_tokens === "number") {
-						promptTokens = usage.prompt_tokens;
+						result.promptTokens = usage.prompt_tokens;
 					}
 					if (typeof usage.completion_tokens === "number") {
-						completionTokens = usage.completion_tokens;
+						result.completionTokens = usage.completion_tokens;
 					}
 					if (typeof usage.cached_tokens === "number") {
-						cachedPromptTokens = usage.cached_tokens;
+						result.cachedPromptTokens = usage.cached_tokens;
 					}
 				},
 				disableReasoning: this.disableReasoning,
 			});
 
-			const assistantText = textParts.join("");
-			onLifecycle?.(
-				daemonId ? { phase: "completed", daemonId } : { phase: "completed" },
-			);
-			return {
-				assistantText,
-				toolCalls,
-				...(costUsd !== undefined ? { costUsd } : {}),
-				...(promptTokens !== undefined ? { promptTokens } : {}),
-				...(completionTokens !== undefined ? { completionTokens } : {}),
-				...(cachedPromptTokens !== undefined ? { cachedPromptTokens } : {}),
-			};
+			report({ phase: "completed" });
+			return result;
 		} catch (error) {
-			onLifecycle?.(
-				daemonId
-					? { phase: "errored", daemonId, error }
-					: { phase: "errored", error },
-			);
+			report({ phase: "errored", error });
 			throw error;
 		}
 	}

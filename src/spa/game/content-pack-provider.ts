@@ -1,34 +1,18 @@
-import { chatCompletionJson, isRetryPointless } from "../llm-client.js";
+import { errorMessage } from "../llm-errors.js";
 import type { RawBoundPack } from "./binding-aware-validator.js";
 import { validateBoundDualContentPack } from "./binding-aware-validator.js";
-import type { BindingSkeleton } from "./binding-prompt-builder.js";
+import type { DualBindingPhase } from "./binding-prompt-builder.js";
 import { buildDualBindingPrompt } from "./binding-prompt-builder.js";
 import { recordContentPackAttempt } from "./content-pack-attempts.js";
 import type { ValidationError } from "./content-pack-validation.js";
-import {
-	parseJsonCompletion,
-	retryDelayMs,
-	sleepUnlessAborted,
-} from "./json-completion.js";
-
-export type { ValidationError } from "./content-pack-validation.js";
+import { JsonModeProvider } from "./json-completion.js";
+import type { OpenAiMessage } from "./round-llm-provider.js";
 
 const DECOY_FORBIDDEN_WORDS =
 	'"use", "activate", "press", "trigger", "engage", "operate", "interact", "channel", "invoke", "summon", "ignite", "pull", "turn", "twist", "flip", "wind", "crank", "lever", "button", "switch", "control", "panel", "console", "dial", "knob", "handle", "mechanism"';
 
 export interface DualBindingContentPackInput {
-	phases: Array<{
-		settingA: string;
-		settingB: string;
-		theme: string;
-		weatherA: string;
-		weatherB: string;
-		timeOfDayA: string;
-		timeOfDayB: string;
-		bindings: BindingSkeleton[];
-		decoyIds: [string, string];
-		obstacleCount: number;
-	}>;
+	phases: DualBindingPhase[];
 }
 
 export interface DualBindingContentPackProviderResult {
@@ -94,37 +78,7 @@ Return ONLY valid JSON (no markdown, no preamble):
 }`;
 
 const OUTER_ATTEMPT_BUDGET = 3;
-const BACKOFF_MS_BEFORE_RETRY = [1_000, 2_000, 4_000];
-
-export type OuterChatMessage =
-	| { role: "system"; content: string }
-	| { role: "user"; content: string }
-	| { role: "assistant"; content: string };
-
-export function buildOuterMessages(
-	systemPrompt: string,
-	userPrompt: string,
-	prevAssistant: string | null,
-	corrective: string | null,
-): OuterChatMessage[] {
-	const messages: OuterChatMessage[] = [
-		{ role: "system", content: systemPrompt },
-		{ role: "user", content: userPrompt },
-	];
-
-	if (prevAssistant !== null) {
-		messages.push({ role: "assistant", content: prevAssistant });
-	}
-
-	if (corrective !== null) {
-		messages.push({
-			role: "user",
-			content: `Your previous attempt failed validation. Specific issues:\n${corrective}\n\nProduce a fully valid response that addresses every issue above. Repair the previous JSON in-place where possible — keep entity IDs, structure, and any fields that already passed.`,
-		});
-	}
-
-	return messages;
-}
+const FIRST_RETRY_BACKOFF_MS = 1_000;
 
 function retryUnitLabel(unit: ValidationError["retryUnit"]): string {
 	const unitLabel = retryUnitKindLabel(unit);
@@ -174,39 +128,23 @@ export function buildCorrectiveFeedback(errors: ValidationError[]): string {
 		.join("\n");
 }
 
-export class BrowserContentPackProvider implements ContentPackProvider {
-	private readonly disableReasoning: boolean;
-	private readonly chatFn: typeof chatCompletionJson;
-	private readonly signal: AbortSignal | undefined;
+export function repairTurns(
+	raw: string,
+	errors: ValidationError[],
+): OpenAiMessage[] {
+	return [
+		{ role: "assistant", content: raw },
+		{
+			role: "user",
+			content: `Your previous attempt failed validation. Specific issues:\n${buildCorrectiveFeedback(errors)}\n\nProduce a fully valid response that addresses every issue above. Repair the previous JSON in-place where possible — keep entity IDs, structure, and any fields that already passed.`,
+		},
+	];
+}
 
-	constructor(
-		opts: {
-			disableReasoning?: boolean;
-			chatFn?: typeof chatCompletionJson;
-			signal?: AbortSignal;
-		} = {},
-	) {
-		this.disableReasoning = opts.disableReasoning ?? false;
-		this.chatFn = opts.chatFn ?? chatCompletionJson;
-		this.signal = opts.signal;
-	}
-
-	private async callAndParse(
-		messages: OuterChatMessage[],
-		label: string,
-	): Promise<{ parsed: unknown; raw: string }> {
-		const result = await this.chatFn({
-			messages,
-			disableReasoning: this.disableReasoning,
-			...(this.signal !== undefined ? { signal: this.signal } : {}),
-		});
-		return parseJsonCompletion(
-			result,
-			label,
-			(message) => new ContentPackError(message),
-		);
-	}
-
+export class BrowserContentPackProvider
+	extends JsonModeProvider
+	implements ContentPackProvider
+{
 	async generateDualContentPacks(
 		input: DualBindingContentPackInput,
 	): Promise<DualBindingContentPackProviderResult> {
@@ -218,82 +156,56 @@ export class BrowserContentPackProvider implements ContentPackProvider {
 		}
 		const schedule = {
 			skeletons: phase.bindings,
-			decoys: [{ id: "decoy-0" }, { id: "decoy-1" }],
+			decoys: phase.decoyIds.map((id) => ({ id })),
 			obstacleCount: phase.obstacleCount,
 		};
-		const baseUserPrompt = buildDualBindingPrompt(
-			phase.bindings.map((b) => b.type),
-			phase.settingA,
-			phase.settingB,
-			phase.theme,
-			phase.weatherA,
-			phase.weatherB,
-			phase.timeOfDayA,
-			phase.timeOfDayB,
-			phase.obstacleCount,
-		).userMessage;
-
-		const systemPrompt = DUAL_CONTENT_PACK_SYSTEM_PROMPT;
-		let correctiveFeedback: string | null = null;
-		let prevAssistantRaw: string | null = null;
+		const freshConversation: OpenAiMessage[] = [
+			{ role: "system", content: DUAL_CONTENT_PACK_SYSTEM_PROMPT },
+			{ role: "user", content: buildDualBindingPrompt(phase) },
+		];
+		let messages = freshConversation;
 
 		for (let attempt = 0; attempt < OUTER_ATTEMPT_BUDGET; attempt++) {
 			try {
-				const messages = buildOuterMessages(
-					systemPrompt,
-					baseUserPrompt,
-					prevAssistantRaw,
-					correctiveFeedback,
-				);
-				const { parsed: rawJson, raw } = await this.callAndParse(
+				const { parsed, raw } = await this.completeJson(
 					messages,
 					"dual content-pack",
+					ContentPackError,
 				);
-				const validationResult = validateBoundDualContentPack(
-					rawJson,
-					schedule,
-				);
-				if (validationResult.ok) {
-					const [phase0] = (rawJson as { phases: [RawDualPhase] }).phases;
+				const validation = validateBoundDualContentPack(parsed, schedule);
+				if (validation.ok) {
 					recordContentPackAttempt({
 						op: "dual",
 						attempt,
 						outcome: "ok",
 						rawLength: raw.length,
 					});
-					return {
-						phases: [
-							{
-								rawPackA: phase0.packA,
-								rawPackB: phase0.packB,
-							},
-						],
-					};
+					const [{ packA, packB }] = (parsed as { phases: [RawDualPhase] })
+						.phases;
+					return { phases: [{ rawPackA: packA, rawPackB: packB }] };
 				}
 				recordContentPackAttempt({
 					op: "dual",
 					attempt,
 					outcome: "validation-failed",
-					validationErrors: validationResult.errors,
+					validationErrors: validation.errors,
 					rawLength: raw.length,
 				});
-				correctiveFeedback = buildCorrectiveFeedback(validationResult.errors);
-				prevAssistantRaw = raw;
+				messages = [
+					...freshConversation,
+					...repairTurns(raw, validation.errors),
+				];
 			} catch (err) {
-				if (isRetryPointless(err) || this.signal?.aborted) throw err;
+				if (this.isFinalError(err)) throw err;
 				recordContentPackAttempt({
 					op: "dual",
 					attempt,
 					outcome: "hard-error",
-					errorMessage: err instanceof Error ? err.message : String(err),
+					errorMessage: errorMessage(err),
 				});
 				if (attempt === OUTER_ATTEMPT_BUDGET - 1) throw err;
-				const backoffMs = BACKOFF_MS_BEFORE_RETRY[attempt];
-				if (backoffMs !== undefined) {
-					await sleepUnlessAborted(retryDelayMs(err, backoffMs), this.signal);
-				}
-				correctiveFeedback = null;
-				prevAssistantRaw = null;
+				await this.backOff(err, FIRST_RETRY_BACKOFF_MS * 2 ** attempt);
+				messages = freshConversation;
 			}
 		}
 

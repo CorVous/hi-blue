@@ -1,6 +1,11 @@
-import { PINNED_MODEL, PINNED_PROVIDER_ROUTING } from "../model.js";
+import {
+	OPENROUTER_API_URL,
+	PINNED_MODEL,
+	PINNED_PROVIDER_ROUTING,
+} from "../model.js";
 import type { OpenAiMessage } from "./game/round-llm-provider.js";
 import type { OpenAiTool } from "./game/tool-registry.js";
+import { asRecord, stringOr } from "./json-narrowing.js";
 import {
 	CapHitError,
 	HttpStatusError,
@@ -10,7 +15,7 @@ import { readStoredByokKey } from "./openrouter-key.js";
 import type { ToolCallResult, UsageInfo } from "./streaming.js";
 import { parseSSEStream } from "./streaming.js";
 
-const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const OPENROUTER_URL = `${OPENROUTER_API_URL}/chat/completions`;
 
 export {
 	CapHitError,
@@ -27,16 +32,6 @@ async function readJsonOrNull(response: Response): Promise<unknown> {
 	} catch {
 		return null;
 	}
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return value != null && typeof value === "object"
-		? (value as Record<string, unknown>)
-		: null;
-}
-
-function stringOr<T>(value: unknown, fallback: T): string | T {
-	return typeof value === "string" ? value : fallback;
 }
 
 function errorObjectOf(body: unknown): Record<string, unknown> | null {

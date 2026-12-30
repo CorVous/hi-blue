@@ -1,9 +1,7 @@
-import { PINNED_MODEL, PINNED_PROVIDER } from "../model.js";
-
-const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models";
+import { OPENROUTER_API_URL, PINNED_MODEL, PINNED_PROVIDER } from "../model.js";
 
 export function modelEndpointsUrl(model: string): string {
-	return `${OPENROUTER_MODELS_URL}/${model}/endpoints`;
+	return `${OPENROUTER_API_URL}/models/${model}/endpoints`;
 }
 
 export const USD_TO_MICRO_USD = 1_000_000;

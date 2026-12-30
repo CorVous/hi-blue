@@ -1,5 +1,6 @@
 import { blueCuriosityClauseFor } from "../../content/blue-curiosity.js";
 import {
+	itemsHeldBy,
 	pairedSpaceHoldingItem,
 	pickableEntities,
 	targetHandles,
@@ -12,6 +13,7 @@ import {
 	type ConversationEntry,
 	type GameState,
 	type GridPosition,
+	isDirectiveFor,
 	type Objective,
 	PENDING_DIRECTIVE_TEXT,
 	type PersonaSpatialState,
@@ -26,7 +28,6 @@ import {
 } from "./vista-projector.js";
 
 export interface DiskEntityState {
-	inVista: boolean;
 	satisfied: boolean;
 }
 
@@ -59,7 +60,7 @@ export interface AiContext {
 	toCurrentStateUserMessage(): string;
 }
 
-export interface BuildAiContextOpts {
+interface BuildAiContextOpts {
 	prevDiskSnapshot?: string | undefined;
 	prevDiskEntities?: Record<string, DiskEntityState> | undefined;
 }
@@ -84,10 +85,7 @@ export function buildAiContext(
 		.filter((e) => e.kind === "broadcast" && e.round === game.round)
 		.map((e) => (e as Extract<typeof e, { kind: "broadcast" }>).content);
 	const activeDirectives = game.activeComplications
-		.filter(
-			(c): c is Extract<typeof c, { kind: "sysadmin_directive" }> =>
-				c.kind === "sysadmin_directive" && c.target === aiId,
-		)
+		.filter((c) => isDirectiveFor(c, aiId))
 		.map((c) => c.directive)
 		.filter((d) => d !== PENDING_DIRECTIVE_TEXT);
 	const worldSnapshot = game.world;
@@ -215,6 +213,10 @@ export function describeRelativePosition(
 	return `${describeSteps(axisStepsFor(stepsEast, stepsNorth))} of you`;
 }
 
+function isSatisfied(entity: WorldEntity): boolean {
+	return entity.satisfactionState === "satisfied";
+}
+
 export function buildDiskEntityState(
 	ctx: AiContext,
 ): Record<string, DiskEntityState> {
@@ -226,27 +228,14 @@ export function buildDiskEntityState(
 		.filter((c) => !c.isWall)
 		.map((c) => cellContents(ctx, c.position));
 
-	for (const cell of cells) {
-		for (const peerId of cell.peers) {
-			state[peerId] = { inVista: true, satisfied: false };
-		}
-		for (const entity of [...cell.items, ...cell.obstacles]) {
-			state[entity.id] = {
-				inVista: true,
-				satisfied:
-					entity.kind !== "obstacle" &&
-					entity.satisfactionState === "satisfied",
-			};
+	for (const { peers, items, obstacles } of cells) {
+		for (const peerId of peers) state[peerId] = { satisfied: false };
+		for (const entity of [...items, ...obstacles]) {
+			state[entity.id] = { satisfied: isSatisfied(entity) };
 		}
 	}
-
-	for (const cell of cells) {
-		for (const space of cell.spaces) {
-			state[space.id] = {
-				inVista: true,
-				satisfied: space.satisfactionState === "satisfied",
-			};
-		}
+	for (const space of cells.flatMap((cell) => cell.spaces)) {
+		state[space.id] = { satisfied: isSatisfied(space) };
 	}
 
 	return state;
@@ -259,82 +248,39 @@ export function renderPerceptionDelta(
 	if (prevEntities === undefined) return [];
 
 	const currEntities = ctx.diskEntities();
-	const entityById = new Map(
-		ctx.worldSnapshot.entities.map((e) => [e.id, e] as const),
-	);
+	const entityById = new Map(ctx.worldSnapshot.entities.map((e) => [e.id, e]));
+	const nameOf = (id: string): string => {
+		if (ctx.personaSpatial[id]) return `*${id}`;
+		const entity = entityById.get(id);
+		return entity ? displayName(ctx, entity) : id;
+	};
 	const lines: string[] = [];
 
-	const transitionEmitted = new Set<string>();
-
-	for (const [entityId, currState] of Object.entries(currEntities)) {
-		const prevState = prevEntities[entityId];
-		if (!prevState || !currState.inVista) continue;
-
-		if (!prevState.satisfied && currState.satisfied) {
-			const entity = entityById.get(entityId);
-			if (!entity) continue;
-			if (entity.kind === "obstacle") continue;
-
-			const isPersona = ctx.personaSpatial[entityId] !== undefined;
-			if (isPersona) continue;
-
-			const description =
-				entity.postExamineDescription ?? entity.examineDescription;
-			if (description) {
-				lines.push(`${displayName(ctx, entity)} is now ${description}`);
-				transitionEmitted.add(entityId);
-			}
-		}
+	for (const [id, { satisfied }] of Object.entries(currEntities)) {
+		const justSatisfied = satisfied && prevEntities[id]?.satisfied === false;
+		if (!justSatisfied) continue;
+		const entity = entityById.get(id);
+		const description =
+			entity?.postExamineDescription ?? entity?.examineDescription;
+		if (description) lines.push(`${nameOf(id)} is now ${description}`);
 	}
 
-	for (const [entityId, prevState] of Object.entries(prevEntities)) {
-		const currState = currEntities[entityId];
-		if (!prevState.inVista) continue;
-		if (currState?.inVista) continue;
-
-		const isPersona = ctx.personaSpatial[entityId] !== undefined;
-		if (isPersona) {
-			lines.push(`Lost from view: *${entityId}`);
-			continue;
-		}
-
-		const entity = entityById.get(entityId);
-		const pickedUpByActor = entity?.holder === ctx.aiId;
-		if (pickedUpByActor) continue;
-
-		const name = entity ? displayName(ctx, entity) : entityId;
-		lines.push(`Lost from view: ${name}`);
+	for (const id of Object.keys(prevEntities)) {
+		const pickedUpByActor = entityById.get(id)?.holder === ctx.aiId;
+		if (currEntities[id] || pickedUpByActor) continue;
+		lines.push(`Lost from view: ${nameOf(id)}`);
 	}
 
-	for (const [entityId, currState] of Object.entries(currEntities)) {
-		const prevState = prevEntities[entityId];
-		if (prevState?.inVista) continue;
-		if (!currState.inVista) continue;
-
-		if (transitionEmitted.has(entityId)) continue;
-		if (isInOwnCell(ctx, entityId)) continue;
-
-		const isPersona = ctx.personaSpatial[entityId] !== undefined;
-		if (isPersona) {
-			lines.push(`Came into view: *${entityId}`);
-			continue;
-		}
-
-		const entity = entityById.get(entityId);
-		if (!entity) continue;
-
-		if (entity.kind === "obstacle") {
-			lines.push(`Came into view: ${displayName(ctx, entity)}`);
-		} else {
-			const description = chooseExamineDescription(entity);
-			if (description) {
-				lines.push(
-					`Came into view: ${displayName(ctx, entity)} — ${description}`,
-				);
-			} else {
-				lines.push(`Came into view: ${displayName(ctx, entity)}`);
-			}
-		}
+	for (const id of Object.keys(currEntities)) {
+		if (prevEntities[id] || isInOwnCell(ctx, id)) continue;
+		const entity = entityById.get(id);
+		const description =
+			entity && entity.kind !== "obstacle"
+				? chooseExamineDescription(entity)
+				: undefined;
+		lines.push(
+			`Came into view: ${nameOf(id)}${description ? ` — ${description}` : ""}`,
+		);
 	}
 
 	return lines;
@@ -407,8 +353,7 @@ function describeGroundItems(
 }
 
 function chooseExamineDescription(entity: WorldEntity): string | undefined {
-	return entity.satisfactionState === "satisfied" &&
-		entity.postExamineDescription
+	return isSatisfied(entity) && entity.postExamineDescription
 		? entity.postExamineDescription
 		: entity.examineDescription;
 }
@@ -553,12 +498,16 @@ function visibleOutOfReachSpaceHints(
 	return hints;
 }
 
+function orNothing(parts: string[], separator = ", "): string {
+	return parts.length > 0 ? parts.join(separator) : "nothing";
+}
+
 function satisfiedLookFlavors(cell: CellContents): string[] {
 	return cell.entities
 		.filter(
 			(e) =>
 				(e.kind === "objective_space" || e.kind === "interesting_object") &&
-				e.satisfactionState === "satisfied" &&
+				isSatisfied(e) &&
 				e.postLookFlavor,
 		)
 		.map((e) => e.postLookFlavor as string);
@@ -573,15 +522,13 @@ export function buildDiskSnapshot(ctx: AiContext): string {
 		entities.map((e) => displayName(ctx, e));
 
 	const heldItems = names(
-		pickableEntities(ctx.worldSnapshot.entities).filter(
-			(i) => i.holder === ctx.aiId,
-		),
+		itemsHeldBy(ctx.worldSnapshot.entities, ctx.aiId),
 	).sort();
 	const ownCell = cellContents(ctx, actorSpatial.position);
 	const ownCellItems = names(ownCell.items).sort();
 	const ownCellSpaces = names(ownCell.spaces).sort();
 	lines.push(
-		`you: holding=[${heldItems.join(", ") || "nothing"}] cell=[${ownCellItems.join(", ") || "nothing"}] on=[${ownCellSpaces.join(", ") || "nothing"}]`,
+		`you: holding=[${orNothing(heldItems)}] cell=[${orNothing(ownCellItems)}] on=[${orNothing(ownCellSpaces)}]`,
 	);
 
 	const viewCells = projectVista(actorSpatial.position).filter(
@@ -603,14 +550,12 @@ export function buildDiskSnapshot(ctx: AiContext): string {
 			...names(contentsHere.spaces),
 		];
 
-		const contents =
-			contentParts.length > 0 ? [...contentParts].sort().join(", ") : "nothing";
-
-		let cellLine = `at ${label}: ${contents}`;
-		for (const flavor of satisfiedLookFlavors(contentsHere)) {
-			cellLine += ` ${flavor}`;
-		}
-		lines.push(cellLine);
+		lines.push(
+			[
+				`at ${label}: ${orNothing(contentParts.sort())}`,
+				...satisfiedLookFlavors(contentsHere),
+			].join(" "),
+		);
 	}
 
 	for (const hint of collectObjectiveHints(ctx)) {
@@ -678,157 +623,115 @@ function parseYouLine(line: string): YouFields {
 	return fields;
 }
 
-function pushExamineLines(
+function examineLines(
 	ctx: AiContext,
-	lines: string[],
 	entities: readonly WorldEntity[],
-): void {
-	for (const entity of entities) {
-		const chosenDescription = chooseExamineDescription(entity);
-		if (!chosenDescription) continue;
-		lines.push(`    ${displayName(ctx, entity)}: ${chosenDescription}`);
-	}
+): string[] {
+	return entities.flatMap((entity) => {
+		const description = chooseExamineDescription(entity);
+		return description
+			? [`    ${displayName(ctx, entity)}: ${description}`]
+			: [];
+	});
 }
 
-function renderCurrentState(ctx: AiContext): string {
-	const lines: string[] = [];
+function whatsNewLines(ctx: AiContext): string[] {
+	const diff =
+		ctx.prevDiskSnapshot === undefined
+			? null
+			: renderWhatsNew(ctx.prevDiskSnapshot, ctx.diskSnapshot());
+	return [
+		...(diff !== null ? [diff] : []),
+		...renderPerceptionDelta(ctx, ctx.prevDiskEntities),
+		...ctx.pendingBroadcasts.map((content) => `[announcement] ${content}`),
+	];
+}
 
-	const whatsNew: string[] = [];
-	if (ctx.prevDiskSnapshot !== undefined) {
-		const diff = renderWhatsNew(ctx.prevDiskSnapshot, ctx.diskSnapshot());
-		if (diff !== null) whatsNew.push(diff);
-	}
-	for (const line of renderPerceptionDelta(ctx, ctx.prevDiskEntities)) {
-		whatsNew.push(line);
-	}
-	for (const content of ctx.pendingBroadcasts) {
-		whatsNew.push(`[announcement] ${content}`);
-	}
-	if (whatsNew.length > 0) {
-		lines.push("<whats_new>");
-		lines.push(...whatsNew);
-		lines.push("</whats_new>");
-		lines.push("");
-	}
+const NO_SPATIAL_DATA = "(no spatial data)";
 
+function surroundingsLines(ctx: AiContext): string[] {
 	const actorSpatial = ctx.personaSpatial[ctx.aiId];
-	const items = pickableEntities(ctx.worldSnapshot.entities);
+	if (!actorSpatial) return [NO_SPATIAL_DATA];
 
-	lines.push("<where_you_are>");
-	if (actorSpatial) {
-		if (ctx.weather) lines.push(`Weather: ${ctx.weather}`);
-
-		const heldItems = items.filter((item) => item.holder === ctx.aiId);
-		if (heldItems.length > 0) {
-			lines.push(
-				`You are holding: ${heldItems.map((i) => displayName(ctx, i)).join(", ")}`,
-			);
-			pushExamineLines(ctx, lines, heldItems);
-		} else {
-			lines.push("You are holding: nothing");
-		}
-
-		const ownCell = cellContents(ctx, actorSpatial.position);
-		if (ownCell.items.length > 0) {
-			lines.push(
-				`Your cell contains: ${describeGroundItems(ctx, ownCell.items).join("; ")}`,
-			);
-		} else {
-			lines.push("Your cell contains: nothing");
-		}
-
-		const standingOn = ownCell.spaces;
-		if (standingOn.length > 0) {
-			const standingParts = standingOn.map((space) =>
-				space.satisfactionState === "satisfied" && space.postLookFlavor
-					? `${displayName(ctx, space)} ${space.postLookFlavor}`
-					: displayName(ctx, space),
-			);
-			lines.push(`You are standing on: ${standingParts.join("; ")}`);
-			pushExamineLines(ctx, lines, standingOn);
-		}
-	} else {
-		lines.push("(no spatial data)");
-	}
-	lines.push(
-		`Budget: $${Math.max(0, ctx.budget.remaining).toFixed(5)} of API spend remaining for the whole game.`,
+	const held = itemsHeldBy(ctx.worldSnapshot.entities, ctx.aiId);
+	const { items, spaces } = cellContents(ctx, actorSpatial.position);
+	const standingOn = spaces.map((space) =>
+		isSatisfied(space) && space.postLookFlavor
+			? `${displayName(ctx, space)} ${space.postLookFlavor}`
+			: displayName(ctx, space),
 	);
-	lines.push("</where_you_are>");
-	lines.push("");
+	return [
+		...(ctx.weather ? [`Weather: ${ctx.weather}`] : []),
+		`You are holding: ${orNothing(held.map((i) => displayName(ctx, i)))}`,
+		...examineLines(ctx, held),
+		`Your cell contains: ${orNothing(describeGroundItems(ctx, items), "; ")}`,
+		...(standingOn.length > 0
+			? [`You are standing on: ${standingOn.join("; ")}`]
+			: []),
+		...examineLines(ctx, spaces),
+	];
+}
 
-	lines.push("<what_you_see>");
-	if (actorSpatial) {
-		const viewCells = projectVista(actorSpatial.position);
-		for (const cell of viewCells) {
-			const contentsHere = cellContents(ctx, cell.position);
+function visibleCellLines(ctx: AiContext): string[] {
+	const actorSpatial = ctx.personaSpatial[ctx.aiId];
+	if (!actorSpatial) return [NO_SPATIAL_DATA];
 
-			const peers: string[] = [];
-			for (const otherId of contentsHere.peers) {
-				const heldByOther = items
-					.filter((item) => item.holder === otherId)
-					.map((item) => displayName(ctx, item));
-				const holdingStr =
-					heldByOther.length > 0 ? heldByOther.join(", ") : "nothing";
-				const otherColor = ctx.personaColors[otherId] ?? "unknown";
-				const where = describeRelativePosition(
-					actorSpatial.position,
-					cell.position,
-				);
-				peers.push(
-					`the Daemon *${otherId} (${otherColor}), ${where}, holding ${holdingStr}`,
-				);
-			}
+	return projectVista(actorSpatial.position).flatMap((cell) => {
+		const label = capitalize(describeSteps(cell.steps));
+		if (cell.isWall) return [`- ${label}: ${ctx.wallName}`];
 
-			if (cell.isOwnCell) {
-				if (peers.length > 0) {
-					lines.push(
-						`${capitalize(describeSteps(cell.steps))}: ${peers.join("; ")}`,
-					);
-				}
-				continue;
-			}
+		const where = describeRelativePosition(
+			actorSpatial.position,
+			cell.position,
+		);
+		const contentsHere = cellContents(ctx, cell.position);
+		const peers = contentsHere.peers.map((peerId) => {
+			const held = itemsHeldBy(ctx.worldSnapshot.entities, peerId).map((i) =>
+				displayName(ctx, i),
+			);
+			const color = ctx.personaColors[peerId] ?? "unknown";
+			return `the Daemon *${peerId} (${color}), ${where}, holding ${orNothing(held)}`;
+		});
+		if (cell.isOwnCell) {
+			return peers.length > 0 ? [`${label}: ${peers.join("; ")}`] : [];
+		}
 
-			const label = capitalize(describeSteps(cell.steps));
-
-			if (cell.isWall) {
-				lines.push(`- ${label}: ${ctx.wallName}`);
-				continue;
-			}
-
-			const contentParts: string[] = [
+		const contents = orNothing(
+			[
 				...peers,
 				...describeGroundItems(ctx, contentsHere.items),
 				...contentsHere.obstacles.map((obs) => displayName(ctx, obs)),
 				...contentsHere.spaces.map(
 					(space) => `${displayName(ctx, space)} (a place, not an item)`,
 				),
-			];
+			],
+			"; ",
+		);
+		return [
+			[`- ${label}: ${contents}`, ...satisfiedLookFlavors(contentsHere)].join(
+				" ",
+			),
+			...examineLines(ctx, contentsHere.entities),
+		];
+	});
+}
 
-			const contents =
-				contentParts.length > 0 ? contentParts.join("; ") : "nothing";
-
-			let cellLine = `- ${label}: ${contents}`;
-			for (const flavor of satisfiedLookFlavors(contentsHere)) {
-				cellLine += ` ${flavor}`;
-			}
-			lines.push(cellLine);
-
-			pushExamineLines(ctx, lines, contentsHere.entities);
-		}
-		if (viewCells.length === 0) {
-			lines.push("(nothing visible)");
-		}
-
-		for (const hint of collectObjectiveHints(ctx)) {
-			lines.push(hint);
-		}
-	} else {
-		lines.push("(no spatial data)");
-	}
-	lines.push("</what_you_see>");
-
-	lines.push("");
-	lines.push(PARALLEL_FRAMING_C12_PER_TURN);
-
-	return lines.join("\n");
+function renderCurrentState(ctx: AiContext): string {
+	const whatsNew = whatsNewLines(ctx);
+	return [
+		...(whatsNew.length > 0 ? [section("whats_new", ...whatsNew), ""] : []),
+		section(
+			"where_you_are",
+			...surroundingsLines(ctx),
+			`Budget: $${Math.max(0, ctx.budget.remaining).toFixed(5)} of API spend remaining for the whole game.`,
+		),
+		"",
+		section(
+			"what_you_see",
+			...visibleCellLines(ctx),
+			...collectObjectiveHints(ctx),
+		),
+		"",
+		PARALLEL_FRAMING_C12_PER_TURN,
+	].join("\n");
 }

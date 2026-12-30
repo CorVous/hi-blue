@@ -6,3 +6,5 @@ export function cardinalClause(prompt: string): string {
 			.find((line) => /\bnorth\b/.test(line) && /\bsouth\b/.test(line)) ?? ""
 	);
 }
+
+export const SILENT_TURN = "You have received no messages.";

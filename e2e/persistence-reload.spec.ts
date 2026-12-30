@@ -1,42 +1,46 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
 	activePackOf,
+	activeSessionId,
 	CARDINAL_DIRECTIONS,
 	type CardinalDirection,
-	collectPageErrors,
-	expectNoPageErrors,
+	cellOneStepFrom,
+	deobfuscateEngineBlob,
+	expectListingShowsVistaFrom,
+	findRequestForDaemon,
+	fulfillSse,
 	type GridPosition,
 	getAiHandles,
 	goToGame,
-	inRoom,
-	isGridPosition,
-	isJsonModeRequest,
+	isGameplayRequest,
+	isOpenRoomCell,
 	isRequestForDaemon,
-	listingLabels,
-	type ParsedBody,
-	parseRequestBody,
-	positionsEqual,
-	RELATIVE_DIRECTION_WORDS,
+	LIVE_SESSION_SCHEMA_VERSION,
+	messageContents,
+	obstacleCellsOf,
+	panelOf,
+	playRoundAfterReload,
 	readActiveSessionEngine,
-	readActiveSessionFiles,
 	readDaemonFile,
+	readSessionFiles,
+	readSessionMeta,
+	reloadIntoGame,
+	reloadWithEditedEngine,
 	renderedPlayerLine,
+	requireActiveSessionId,
+	routeChatCompletions,
 	type SealedEngine,
-	SSE_HEADERS,
-	sectionBetween,
-	stepDelta,
-	stubChatCompletions,
+	type SealedEntity,
+	sendMessage,
+	systemPromptOf,
+	testExpectingNoPageErrors as test,
 	toolCallSseBody,
-	vistaCells,
-	waitForFirstRoundSaved,
+	transcriptOf,
 	waitForRound,
 	waitForSavedPosition,
-	writeActiveSessionEngine,
 } from "./helpers";
 
 const STUB_COMPLETION = "stub reply";
-
-const LIVE_SESSION_SCHEMA_VERSION = 12;
 
 const ROUNDS_PLAYED_BY_THE_ROUND_TRIP = 2;
 
@@ -44,239 +48,156 @@ const RETIRED_ORIENTATION_KEY = /facing/i;
 
 const RETIRED_CONTENT_PACK_ANCHOR_KEY = /landmark/i;
 
-function cellOneStepFrom(
-	start: GridPosition,
-	direction: CardinalDirection,
-): GridPosition {
-	const delta = stepDelta(direction);
-	return { row: start.row + delta.drow, col: start.col + delta.dcol };
-}
-
 function firstLegalCardinalStep(
 	start: GridPosition,
 	obstacleCells: GridPosition[],
-): { direction: CardinalDirection; destination: GridPosition } | null {
+): { direction: CardinalDirection; destination: GridPosition } {
 	for (const direction of CARDINAL_DIRECTIONS) {
 		const destination = cellOneStepFrom(start, direction);
-		const blocked = obstacleCells.some((cell) =>
-			positionsEqual(cell, destination),
-		);
-		if (inRoom(destination) && !blocked) return { direction, destination };
+		if (isOpenRoomCell(destination, obstacleCells)) {
+			return { direction, destination };
+		}
 	}
-	return null;
+	throw new Error(`No legal cardinal step from ${JSON.stringify(start)}`);
 }
 
 function lineStartingWith(text: string, prefix: string): string {
 	return text.split("\n").find((line) => line.startsWith(prefix)) ?? "";
 }
 
-function findLastBodyForDaemon(
-	bodies: ParsedBody[],
-	daemonName: string,
-): ParsedBody {
-	for (let i = bodies.length - 1; i >= 0; i--) {
-		const body = bodies[i] ?? null;
-		if (isRequestForDaemon(body, daemonName)) return body;
-	}
-	return null;
-}
-
-function joinedContent(body: ParsedBody): {
-	all: string;
-	system: string;
-	tools: string;
-} {
-	const messages = body?.messages ?? [];
-	const contentOf = (m: { content?: string }) => m.content ?? "";
-	return {
-		all: messages.map(contentOf).join("\n"),
-		system: messages.find((m) => m.role === "system")?.content ?? "",
-		tools: messages
-			.filter((m) => m.role === "tool")
-			.map(contentOf)
-			.join("\n"),
-	};
-}
-
-function setEntityHolder(
-	sealed: SealedEngine,
-	entityId: string,
-	holder: string | GridPosition,
-): void {
+function entityIn(sealed: SealedEngine, entityId: string): SealedEntity {
 	const entity = sealed.world.entities.find((e) => e.id === entityId);
 	if (!entity) throw new Error(`No entity ${entityId} in engine.dat`);
-	entity.holder = holder;
+	return entity;
 }
 
-function entityHolderOf(sealed: SealedEngine, entityId: string): unknown {
-	return sealed.world.entities.find((e) => e.id === entityId)?.holder;
+async function readPanelBudgets(
+	page: Page,
+	ids: readonly string[],
+): Promise<Map<string, string | null>> {
+	const budgets = new Map<string, string | null>();
+	for (const id of ids) {
+		const budget = panelOf(page, id).locator(".panel-budget");
+		budgets.set(id, await budget.getAttribute("data-budget"));
+	}
+	return budgets;
 }
 
 test("game state and transcripts persist across mid-round reload", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	const { names, ids } = await goToGame(page, { sse: [STUB_COMPLETION] });
 
-	await expect(page.locator("#composer")).toBeVisible();
+	await sendMessage(page, `*${names[0]} hello`);
+	const sessionId = await requireActiveSessionId(page);
+	await waitForRound(page, sessionId, 1, 15_000);
 
-	await page.fill("#prompt", `*${names[0]} hello`);
-	await expect(page.locator("#send")).toBeEnabled();
-	await page.click("#send");
+	expect(
+		await activeSessionId(page),
+		"active-session pointer must be set",
+	).not.toBeNull();
+	const meta = await readSessionMeta(page, sessionId);
+	expect(meta, "meta.json must be written").not.toBeNull();
+	expect(meta?.round).toBeGreaterThanOrEqual(1);
 
-	await waitForFirstRoundSaved(page);
-
-	const { sessionId, metaRaw } = await page.evaluate(() => {
-		const sid = localStorage.getItem("hi-blue:active-session");
-		const meta = sid
-			? localStorage.getItem(`hi-blue:sessions/${sid}/meta.json`)
-			: null;
-		return { sessionId: sid, metaRaw: meta };
-	});
-	expect(sessionId, "active-session pointer must be set").not.toBeNull();
-	expect(metaRaw, "meta.json must be written").not.toBeNull();
-
-	const meta = JSON.parse(metaRaw as string) as {
-		phase: number;
-		round: number;
-		createdAt: string;
-		lastSavedAt: string;
-	};
-	expect(meta.round).toBeGreaterThanOrEqual(1);
-
-	const preReloadTranscript = await page
-		.locator(`[data-transcript="${ids[0]}"]`)
-		.textContent();
+	const preReloadTranscript = await transcriptOf(page, ids[0]).textContent();
 	expect(preReloadTranscript).toBeTruthy();
 	expect(preReloadTranscript).toContain(renderedPlayerLine("hello"));
 	expect(preReloadTranscript).toContain(STUB_COMPLETION);
 
-	const preReloadBudgets: Record<string, string> = {};
-	for (const aiId of ids) {
-		const el = page.locator(`.ai-panel[data-ai="${aiId}"] .panel-budget`);
-		preReloadBudgets[aiId] = (await el.getAttribute("data-budget")) ?? "";
-	}
+	const preReloadBudgets = await readPanelBudgets(page, ids);
 
-	await page.reload();
-
-	await expect(page.locator("#composer")).toBeVisible();
-
-	await stubChatCompletions(page, [STUB_COMPLETION]);
+	await reloadIntoGame(page);
 
 	const { ids: reloadIds } = await getAiHandles(page);
 
-	const postReloadTranscript = await page
-		.locator(`[data-transcript="${reloadIds[0]}"]`)
-		.textContent();
+	const postReloadTranscript = await transcriptOf(
+		page,
+		reloadIds[0],
+	).textContent();
 	expect(postReloadTranscript).toContain(renderedPlayerLine("hello"));
 	expect(postReloadTranscript).toContain(STUB_COMPLETION);
 	expect(postReloadTranscript).toBe(preReloadTranscript);
 
-	for (const aiId of reloadIds) {
-		const el = page.locator(`.ai-panel[data-ai="${aiId}"] .panel-budget`);
-		const postBudget = await el.getAttribute("data-budget");
-		expect(postBudget, `${aiId} budget must match after reload`).toBe(
-			preReloadBudgets[aiId],
+	for (const [aiId, budget] of await readPanelBudgets(page, reloadIds)) {
+		expect(budget, `${aiId} budget must match after reload`).toBe(
+			preReloadBudgets.get(aiId) ?? "",
 		);
 	}
-
-	await expectNoPageErrors(page, pageErrors);
 });
 
 test("a live-schema session reloads with position, inventory, content state, conversation and perception changes intact", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	const { ids, names } = await goToGame(page, { sse: [STUB_COMPLETION] });
-	await expect(page.locator("#composer")).toBeVisible();
 
+	const sessionId = await requireActiveSessionId(page);
 	const created = await readActiveSessionEngine(page);
 	expect(
-		created.sealed.schemaVersion,
+		created.schemaVersion,
 		"a new session must stamp the live session schema",
 	).toBe(LIVE_SESSION_SCHEMA_VERSION);
 
 	const actorId = ids[0];
 	const actorName = names[0];
-	const actorStart = created.sealed.personaSpatial[actorId]?.position;
+	const actorStart = created.personaSpatial[actorId]?.position;
 	expect(
 		actorStart,
 		`engine.dat must carry a position for ${actorId}`,
 	).toBeTruthy();
 	if (!actorStart) throw new Error(`No position for ${actorId} in engine.dat`);
 
-	const createdPack = activePackOf(created.sealed);
-	if (!createdPack) throw new Error("No active content pack in engine.dat");
+	const createdPack = activePackOf(created);
 	expect(createdPack.setting.length).toBeGreaterThan(0);
 
-	const obstacleCells = (createdPack.entities ?? [])
-		.filter((entity) => entity.kind === "obstacle")
-		.map((entity) => entity.holder)
-		.filter(isGridPosition);
-	const plannedStep = firstLegalCardinalStep(actorStart, obstacleCells);
-	if (!plannedStep) throw new Error(`No legal cardinal step for ${actorId}`);
-	const { direction, destination } = plannedStep;
+	const { direction, destination } = firstLegalCardinalStep(
+		actorStart,
+		obstacleCellsOf(createdPack),
+	);
 
-	const stubDecoys = created.sealed.world.entities.filter(
+	const stubDecoys = created.world.entities.filter(
 		(entity) => entity.kind === "interesting_object",
 	);
 	expect(
 		stubDecoys.length,
 		"the stub Content Pack places two decoys",
 	).toBeGreaterThanOrEqual(2);
-	const heldItem = stubDecoys[0];
-	const destinationItem = stubDecoys[1];
+	const [heldItem, destinationItem] = stubDecoys;
 	if (!heldItem || !destinationItem) {
 		throw new Error("the stub Content Pack must place two decoys");
 	}
-	const seeded = structuredClone(created.sealed);
-	setEntityHolder(seeded, heldItem.id, actorId);
-	setEntityHolder(seeded, destinationItem.id, destination);
-	await writeActiveSessionEngine(page, created.sessionId, seeded);
-
-	await page.reload();
-	await expect(page.locator("#composer")).toBeVisible();
-
-	const capturedBodies: ParsedBody[] = [];
-	await stubChatCompletions(page, (request) => {
-		capturedBodies.push(parseRequestBody(request));
-		return [STUB_COMPLETION];
+	await reloadWithEditedEngine(page, (sealed) => {
+		entityIn(sealed, heldItem.id).holder = actorId;
+		entityIn(sealed, destinationItem.id).holder = destination;
 	});
+
 	let goToolCallServed = false;
-	await page.route("**/v1/chat/completions", async (route, request) => {
-		const body = parseRequestBody(request);
-		if (isJsonModeRequest(body)) {
-			await route.fallback();
-			return;
-		}
-		if (!goToolCallServed && isRequestForDaemon(body, actorName)) {
+	await routeChatCompletions(
+		page,
+		(body) =>
+			!goToolCallServed &&
+			isGameplayRequest(body) &&
+			isRequestForDaemon(body, actorName),
+		async (route) => {
 			goToolCallServed = true;
-			await route.fulfill({
-				status: 200,
-				headers: SSE_HEADERS,
-				body: toolCallSseBody("go", { direction }),
-			});
-			return;
-		}
-		await route.fallback();
+			await fulfillSse(route, toolCallSseBody("go", { direction }));
+		},
+	);
+
+	await sendMessage(page, `*${actorName} go ${direction}!`, {
+		timeout: 15_000,
 	});
 
-	await page.locator("#prompt").fill(`*${actorName} go ${direction}!`);
-	await expect(page.locator("#send")).toBeEnabled({ timeout: 15_000 });
-	await page.locator("#send").click();
-
-	await waitForSavedPosition(page, created.sessionId, actorId, destination);
+	await waitForSavedPosition(page, sessionId, actorId, destination);
 
 	const afterGo = await readActiveSessionEngine(page);
-	expect(afterGo.sealed.schemaVersion).toBe(LIVE_SESSION_SCHEMA_VERSION);
+	expect(afterGo.schemaVersion).toBe(LIVE_SESSION_SCHEMA_VERSION);
 	expect(
-		afterGo.sealed.personaSpatial[actorId]?.position,
+		afterGo.personaSpatial[actorId]?.position,
 		"the live step must persist the actor's position",
 	).toEqual(destination);
 
-	const actorFile = await readDaemonFile(page, created.sessionId, actorId);
+	const actorFile = await readDaemonFile(page, sessionId, actorId);
 	const goEntry = actorFile.conversationLog.find(
 		(entry) => entry.kind === "tool-call" && entry.toolName === "go",
 	);
@@ -291,115 +212,69 @@ test("a live-schema session reloads with position, inventory, content state, con
 		"the step must persist its perception change (diskDelta)",
 	).toContain(destinationItem.name);
 
-	const packAfterAnySettingShift = activePackOf(afterGo.sealed) ?? createdPack;
+	const packAfterAnySettingShift = activePackOf(afterGo);
 
-	await page.reload();
-	await expect(page.locator("#composer")).toBeVisible();
+	await reloadIntoGame(page);
+	const daemonRequests = await playRoundAfterReload(page, { timeout: 15_000 });
 
-	capturedBodies.length = 0;
-	await stubChatCompletions(page, (request) => {
-		capturedBodies.push(parseRequestBody(request));
-		return [STUB_COMPLETION];
-	});
-	const { names: reloadNames } = await getAiHandles(page);
-	await page.locator("#prompt").fill(`*${reloadNames[0]} hi`);
-	await expect(page.locator("#send")).toBeEnabled({ timeout: 15_000 });
-	await page.locator("#send").click();
-	await expect
-		.poll(() => capturedBodies.length, { timeout: 30_000 })
-		.toBeGreaterThanOrEqual(3);
+	const actorRequest = findRequestForDaemon(daemonRequests, actorName);
+	const systemPrompt = systemPromptOf(actorRequest);
+	const allContent = messageContents(actorRequest).join("\n");
+	const toolResults = messageContents({
+		messages: (actorRequest.messages ?? []).filter((m) => m.role === "tool"),
+	}).join("\n");
 
-	const actorBody = findLastBodyForDaemon(capturedBodies, actorName);
-	expect(
-		actorBody,
-		`No request body found for ${actorName} after reload. ` +
-			`Captured ${capturedBodies.length} bodies.`,
-	).not.toBeNull();
-	if (!actorBody) throw new Error(`No request body for ${actorName}`);
-	const content = joinedContent(actorBody);
-
-	const listing = sectionBetween(
-		content.all,
-		"<what_you_see>",
-		"</what_you_see>",
+	expectListingShowsVistaFrom(
+		allContent,
+		destination,
+		packAfterAnySettingShift.wallName,
 	);
-	const expectedCells = vistaCells(destination).filter(
-		(cell) => !cell.isOwnCell,
-	);
-	expect(
-		listingLabels(listing),
-		`Expected the 12 non-own cells of the Vista at ` +
-			`(${destination.row}, ${destination.col}).\nListing:\n${listing}`,
-	).toHaveLength(expectedCells.length);
-	expect(
-		new Set(listingLabels(listing)),
-		`Expected exactly the cells of the radius-2 Vista at ` +
-			`(${destination.row}, ${destination.col}).\nListing:\n${listing}`,
-	).toEqual(new Set(expectedCells.map((cell) => cell.label)));
-	for (const cell of expectedCells) {
-		if (!cell.isWall) continue;
-		expect(
-			listing,
-			`Out-of-bounds cell "${cell.label}" must be listed as a Wall`,
-		).toContain(`- ${cell.label}: ${packAfterAnySettingShift.wallName}`);
-	}
-	expect(
-		listing,
-		"A Daemon's listing must not phrase anything relative to an orientation",
-	).not.toMatch(RELATIVE_DIRECTION_WORDS);
 
-	const cellLine = lineStartingWith(content.all, "Your cell contains:");
 	expect(
-		cellLine,
-		`The restored position must be the cell the step landed on.\n${content.all}`,
+		lineStartingWith(allContent, "Your cell contains:"),
+		`The restored position must be the cell the step landed on.\n${allContent}`,
 	).toContain(destinationItem.name);
-
-	const holdingLine = lineStartingWith(content.all, "You are holding:");
 	expect(
-		holdingLine,
-		`The held entity must restore as inventory.\n${content.all}`,
+		lineStartingWith(allContent, "You are holding:"),
+		`The held entity must restore as inventory.\n${allContent}`,
 	).toContain(heldItem.name);
 
 	const authoredSettings = [
-		created.sealed.contentPacksA?.[0]?.setting,
-		created.sealed.contentPacksB?.[0]?.setting,
-	].filter((setting): setting is string => typeof setting === "string");
-	expect(content.system).toContain("<setting>");
+		...created.contentPacksA,
+		...created.contentPacksB,
+	].map((pack) => pack.setting);
+	expect(systemPrompt).toContain("<setting>");
 	expect(
-		authoredSettings.some((setting) => content.system.includes(setting)),
+		authoredSettings.some((setting) => systemPrompt.includes(setting)),
 		`Expected an authored setting in the system prompt.\n` +
-			`Settings: ${JSON.stringify(authoredSettings)}\n${content.system}`,
+			`Settings: ${JSON.stringify(authoredSettings)}\n${systemPrompt}`,
 	).toBe(true);
 
-	expect(content.all).toContain(`[Round 0] blue dms you: go ${direction}!`);
+	expect(allContent).toContain(`[Round 0] blue dms you: go ${direction}!`);
 
 	expect(
-		content.tools,
+		toolResults,
 		"the persisted perception change must reappear as a <noticed> block",
 	).toContain("<noticed>");
-	expect(content.tools).toContain(destinationItem.name);
+	expect(toolResults).toContain(destinationItem.name);
 
-	await waitForRound(page, created.sessionId, ROUNDS_PLAYED_BY_THE_ROUND_TRIP);
-	const saved = await readActiveSessionFiles(page);
-	const savedBytes = [
-		saved.meta,
-		...Object.values(saved.daemons),
-		saved.engineJson,
+	await waitForRound(page, sessionId, ROUNDS_PLAYED_BY_THE_ROUND_TRIP);
+	const { "engine.dat": engineBlob = "", ...plainFiles } =
+		await readSessionFiles(page, sessionId);
+	const savedText = [
+		...Object.values(plainFiles),
+		deobfuscateEngineBlob(engineBlob),
 	].join("\n");
-	expect(savedBytes).not.toMatch(RETIRED_ORIENTATION_KEY);
-	expect(savedBytes).not.toMatch(RETIRED_CONTENT_PACK_ANCHOR_KEY);
+	expect(savedText).not.toMatch(RETIRED_ORIENTATION_KEY);
+	expect(savedText).not.toMatch(RETIRED_CONTENT_PACK_ANCHOR_KEY);
 
 	const resaved = await readActiveSessionEngine(page);
-	expect(resaved.sealed.schemaVersion).toBe(LIVE_SESSION_SCHEMA_VERSION);
-	expect(resaved.sealed.personaSpatial[actorId]?.position).toEqual(destination);
-	expect(entityHolderOf(resaved.sealed, heldItem.id)).toBe(actorId);
-	expect(entityHolderOf(resaved.sealed, destinationItem.id)).toEqual(
-		destination,
-	);
+	expect(resaved.schemaVersion).toBe(LIVE_SESSION_SCHEMA_VERSION);
+	expect(resaved.personaSpatial[actorId]?.position).toEqual(destination);
+	expect(entityIn(resaved, heldItem.id).holder).toBe(actorId);
+	expect(entityIn(resaved, destinationItem.id).holder).toEqual(destination);
 	expect(
 		authoredSettings,
 		"the re-saved active pack must still be one of the authored packs",
-	).toContain(activePackOf(resaved.sealed)?.setting);
-
-	await expectNoPageErrors(page, pageErrors);
+	).toContain(activePackOf(resaved).setting);
 });

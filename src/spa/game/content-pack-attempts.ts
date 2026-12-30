@@ -8,8 +8,6 @@ const ATTEMPTS_ENVELOPE_VERSION = 1;
 
 const FAILED_ATTEMPT_LOG_PREFIX = "[content-pack:attempt]";
 
-export type AttemptOutcome = "ok" | "validation-failed" | "hard-error";
-
 interface AttemptValidationError {
 	retryUnitKind: string;
 	rule: string;
@@ -21,7 +19,7 @@ export interface AttemptRecord {
 	ts: number;
 	op: "single" | "dual";
 	attempt: number;
-	outcome: AttemptOutcome;
+	outcome: "ok" | "validation-failed" | "hard-error";
 	errorMessage?: string;
 	validationErrors?: AttemptValidationError[];
 	rawLength?: number;
@@ -35,7 +33,6 @@ interface StorageEnvelope {
 let ringInMemory: AttemptRecord[] | undefined;
 
 function loadFromStorage(): AttemptRecord[] {
-	if (typeof localStorage === "undefined") return [];
 	try {
 		const raw = localStorage.getItem(ATTEMPTS_STORAGE_KEY);
 		if (!raw) return [];
@@ -48,7 +45,6 @@ function loadFromStorage(): AttemptRecord[] {
 }
 
 function persistToStorage(records: AttemptRecord[]): void {
-	if (typeof localStorage === "undefined") return;
 	try {
 		const envelope: StorageEnvelope = { v: ATTEMPTS_ENVELOPE_VERSION, records };
 		localStorage.setItem(ATTEMPTS_STORAGE_KEY, JSON.stringify(envelope));
@@ -56,7 +52,7 @@ function persistToStorage(records: AttemptRecord[]): void {
 }
 
 function getRing(): AttemptRecord[] {
-	if (ringInMemory === undefined) ringInMemory = loadFromStorage();
+	ringInMemory ??= loadFromStorage();
 	return ringInMemory;
 }
 
@@ -69,14 +65,11 @@ function summariseError(err: ValidationError): AttemptValidationError {
 	};
 }
 
-export function recordContentPackAttempt(input: {
-	op: "single" | "dual";
-	attempt: number;
-	outcome: AttemptOutcome;
-	errorMessage?: string;
-	validationErrors?: ValidationError[];
-	rawLength?: number;
-}): void {
+export function recordContentPackAttempt(
+	input: Omit<AttemptRecord, "ts" | "validationErrors"> & {
+		validationErrors?: ValidationError[];
+	},
+): void {
 	if (!__DEV__) return;
 	installDevtoolsAccessor();
 
@@ -109,11 +102,9 @@ export function getContentPackAttempts(): AttemptRecord[] {
 
 export function clearContentPackAttempts(): void {
 	ringInMemory = [];
-	if (typeof localStorage !== "undefined") {
-		try {
-			localStorage.removeItem(ATTEMPTS_STORAGE_KEY);
-		} catch {}
-	}
+	try {
+		localStorage.removeItem(ATTEMPTS_STORAGE_KEY);
+	} catch {}
 }
 
 export function __resetContentPackAttemptsForTests(): void {

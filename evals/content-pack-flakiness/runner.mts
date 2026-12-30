@@ -1,29 +1,35 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
 	SETTING_POOL,
 	THEME_POOL,
 	TIME_OF_DAY_POOL,
 	WEATHER_POOL,
 } from "../../src/content/pools.js";
-import type { ValidationSchedule } from "../../src/spa/game/binding-aware-validator.js";
 import { validateBoundDualContentPack } from "../../src/spa/game/binding-aware-validator.js";
-import { buildDualBindingPrompt } from "../../src/spa/game/binding-prompt-builder.js";
 import {
-	buildCorrectiveFeedback,
-	buildOuterMessages,
+	buildDualBindingPrompt,
+	DECOY_IDS,
+	mintSkeleton,
+} from "../../src/spa/game/binding-prompt-builder.js";
+import {
 	DUAL_CONTENT_PACK_SYSTEM_PROMPT,
-	type OuterChatMessage,
-	type ValidationError,
+	repairTurns,
 } from "../../src/spa/game/content-pack-provider.js";
+import type { ValidationError } from "../../src/spa/game/content-pack-validation.js";
 import { rollObjectiveTypes } from "../../src/spa/game/objective-type-roll.js";
+import type { OpenAiMessage } from "../../src/spa/game/round-llm-provider.js";
+import { drawDistinct, pickFrom } from "../../src/spa/game/shuffle.js";
+import { byDescendingCount, countOccurrences } from "../counts.js";
 import { positiveIntegerKnob } from "../env-knobs.js";
-import { EVAL_MODEL, evalRequestOptions } from "../request-options.js";
+import { errorMessage, writeReport } from "../report.js";
+import {
+	type ChatCompletionResponse,
+	EVAL_MODEL,
+	evalRequestOptions,
+	OPENROUTER_API_KEY,
+	OPENROUTER_HEADERS,
+	OPENROUTER_URL,
+} from "../request-options.js";
 
-const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY ?? "";
-const MODEL = EVAL_MODEL;
 const ITERATIONS = positiveIntegerKnob(
 	"EVAL_ITERATIONS",
 	process.env.EVAL_ITERATIONS,
@@ -71,45 +77,24 @@ interface IterationResult {
 	totalCostUsd?: number;
 }
 
-function rng(): () => number {
-	return Math.random;
+interface HardError {
+	errorMessage: string;
+	rawLength?: number;
 }
 
-function drawDistinct<T>(
-	pool: readonly T[],
-	count: number,
-	r: () => number,
-): T[] {
-	const copy = [...pool];
-	const result: T[] = [];
-	for (let i = 0; i < count && copy.length > 0; i++) {
-		const j = Math.floor(r() * copy.length);
-		result.push(copy.splice(j, 1)[0] as T);
-	}
-	return result;
-}
-
-function drawOne<T>(pool: readonly T[], r: () => number): T {
-	return pool[Math.floor(r() * pool.length)] as T;
-}
-
-interface ModelCallResult {
-	content: string | null;
-	reasoning: string | null;
-	costUsd?: number;
-}
+type PackAnswer = { costUsd: number } & (
+	| { raw: string; parsed: unknown; hardError?: never }
+	| { hardError: HardError }
+);
 
 async function callOpenRouter(
-	messages: OuterChatMessage[],
-): Promise<ModelCallResult> {
+	messages: OpenAiMessage[],
+): Promise<{ raw: string; costUsd: number }> {
 	const resp = await fetch(OPENROUTER_URL, {
 		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-		},
+		headers: OPENROUTER_HEADERS,
 		body: JSON.stringify({
-			model: MODEL,
+			model: EVAL_MODEL,
 			messages,
 			stream: false,
 			response_format: { type: "json_object" },
@@ -122,22 +107,41 @@ async function callOpenRouter(
 		throw new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`);
 	}
 
-	const body = (await resp.json()) as {
-		choices?: Array<{ message?: { content?: string; reasoning?: string } }>;
-		usage?: { cost?: number };
-		error?: { message?: string };
-	};
+	const body: ChatCompletionResponse = await resp.json();
 
 	if (body.error) {
 		throw new Error(`upstream error: ${body.error.message ?? "unknown"}`);
 	}
 
-	const msg = body.choices?.[0]?.message;
+	const message = body.choices?.[0]?.message;
 	return {
-		content: msg?.content ?? null,
-		reasoning: msg?.reasoning ?? null,
-		...(body.usage?.cost !== undefined ? { costUsd: body.usage.cost } : {}),
+		raw: message?.content || message?.reasoning || "",
+		costUsd: body.usage?.cost ?? 0,
 	};
+}
+
+async function requestPack(messages: OpenAiMessage[]): Promise<PackAnswer> {
+	let completion: Awaited<ReturnType<typeof callOpenRouter>>;
+	try {
+		completion = await callOpenRouter(messages);
+	} catch (err) {
+		return { costUsd: 0, hardError: { errorMessage: errorMessage(err) } };
+	}
+	const { raw, costUsd } = completion;
+	if (raw === "") {
+		return {
+			costUsd,
+			hardError: { errorMessage: "empty content and reasoning" },
+		};
+	}
+	try {
+		return { costUsd, raw, parsed: JSON.parse(raw) };
+	} catch {
+		return {
+			costUsd,
+			hardError: { errorMessage: "JSON parse failed", rawLength: raw.length },
+		};
+	}
 }
 
 function summariseValidationError(err: ValidationError) {
@@ -150,160 +154,100 @@ function summariseValidationError(err: ValidationError) {
 }
 
 async function runIteration(iter: number): Promise<IterationResult> {
-	const r = rng();
-	const [settingA, settingB] = drawDistinct(SETTING_POOL, 2, r) as [
+	const [settingA, settingB] = drawDistinct(Math.random, SETTING_POOL, 2) as [
 		string,
 		string,
 	];
-	const weatherA = drawOne(WEATHER_POOL, r);
-	const weatherB = drawOne(WEATHER_POOL, r);
-	const timeOfDayA = drawOne(TIME_OF_DAY_POOL, r);
-	const timeOfDayB = drawOne(TIME_OF_DAY_POOL, r);
-	const theme = drawOne(THEME_POOL, r);
-	const obstacleCount = 1 + Math.floor(r() * MAX_OBSTACLE_COUNT);
-
-	const objectiveTypes = rollObjectiveTypes(r, OBJECTIVE_TYPES_PER_PACK);
-
-	const bindingPrompt = buildDualBindingPrompt(
-		objectiveTypes,
-		settingA,
-		settingB,
-		theme,
-		weatherA,
-		weatherB,
-		timeOfDayA,
-		timeOfDayB,
-		obstacleCount,
+	const weatherA = pickFrom(Math.random, WEATHER_POOL);
+	const weatherB = pickFrom(Math.random, WEATHER_POOL);
+	const timeOfDayA = pickFrom(Math.random, TIME_OF_DAY_POOL);
+	const timeOfDayB = pickFrom(Math.random, TIME_OF_DAY_POOL);
+	const theme = pickFrom(Math.random, THEME_POOL);
+	const obstacleCount = 1 + Math.floor(Math.random() * MAX_OBSTACLE_COUNT);
+	const objectiveTypes = rollObjectiveTypes(
+		Math.random,
+		OBJECTIVE_TYPES_PER_PACK,
 	);
+	const bindings = objectiveTypes.map(mintSkeleton);
 
-	const schedule: ValidationSchedule = {
-		skeletons: bindingPrompt.skeletons,
-		decoys: [{ id: "decoy-0" }, { id: "decoy-1" }],
+	const schedule = {
+		skeletons: bindings,
+		decoys: DECOY_IDS.map((id) => ({ id })),
 		obstacleCount,
 	};
-	const baseUserPrompt = bindingPrompt.userMessage;
-	const systemPrompt = DUAL_CONTENT_PACK_SYSTEM_PROMPT;
-
-	let correctiveFeedback: string | null = null;
-	let prevAssistantRaw: string | null = null;
+	const freshConversation: OpenAiMessage[] = [
+		{ role: "system", content: DUAL_CONTENT_PACK_SYSTEM_PROMPT },
+		{
+			role: "user",
+			content: buildDualBindingPrompt({
+				settingA,
+				settingB,
+				theme,
+				weatherA,
+				weatherB,
+				timeOfDayA,
+				timeOfDayB,
+				bindings,
+				decoyIds: DECOY_IDS,
+				obstacleCount,
+			}),
+		},
+	];
+	let messages = freshConversation;
 	const attempts: AttemptRecord[] = [];
 	let totalCostUsd = 0;
 
-	const thrownResult = (message: string): IterationResult => ({
+	const finish = (
+		finalOutcome: IterationResult["finalOutcome"],
+		finalError?: string,
+	): IterationResult => ({
 		iter,
 		settingA,
 		settingB,
 		theme,
 		objectiveTypes,
-		finalOutcome: "thrown",
-		finalError: message,
+		finalOutcome,
+		...(finalError !== undefined ? { finalError } : {}),
 		attempts,
 		totalCostUsd,
 	});
 
-	for (let outer = 0; outer < OUTER_BUDGET; outer++) {
-		const isLastAttempt = outer === OUTER_BUDGET - 1;
-		const messages = buildOuterMessages(
-			systemPrompt,
-			baseUserPrompt,
-			prevAssistantRaw,
-			correctiveFeedback,
-		);
+	for (let attempt = 0; attempt < OUTER_BUDGET; attempt++) {
+		const answer = await requestPack(messages);
+		totalCostUsd += answer.costUsd;
 
-		let modelResult: ModelCallResult;
-		try {
-			modelResult = await callOpenRouter(messages);
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
+		if (answer.hardError) {
 			attempts.push({
 				iter,
-				attempt: outer,
+				attempt,
 				outcome: "hard-error",
-				errorMessage: message,
+				...answer.hardError,
 			});
-			if (isLastAttempt) return thrownResult(message);
-			correctiveFeedback = null;
-			prevAssistantRaw = null;
+			if (attempt === OUTER_BUDGET - 1) {
+				return finish("thrown", answer.hardError.errorMessage);
+			}
+			messages = freshConversation;
 			continue;
 		}
 
-		if (modelResult.costUsd !== undefined) totalCostUsd += modelResult.costUsd;
-		const raw =
-			modelResult.content !== null && modelResult.content !== ""
-				? modelResult.content
-				: (modelResult.reasoning ?? "");
-
-		if (raw === "") {
-			attempts.push({
-				iter,
-				attempt: outer,
-				outcome: "hard-error",
-				errorMessage: "empty content and reasoning",
-			});
-			if (isLastAttempt) return thrownResult("empty content and reasoning");
-			correctiveFeedback = null;
-			prevAssistantRaw = null;
-			continue;
-		}
-
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(raw);
-		} catch {
-			attempts.push({
-				iter,
-				attempt: outer,
-				outcome: "hard-error",
-				errorMessage: "JSON parse failed",
-				rawLength: raw.length,
-			});
-			if (isLastAttempt) return thrownResult("JSON parse failed");
-			correctiveFeedback = null;
-			prevAssistantRaw = null;
-			continue;
-		}
-
+		const { raw, parsed } = answer;
 		const validation = validateBoundDualContentPack(parsed, schedule);
 		if (validation.ok) {
-			attempts.push({
-				iter,
-				attempt: outer,
-				outcome: "ok",
-				rawLength: raw.length,
-			});
-			return {
-				iter,
-				settingA,
-				settingB,
-				theme,
-				objectiveTypes,
-				finalOutcome: "ok",
-				attempts,
-				totalCostUsd,
-			};
+			attempts.push({ iter, attempt, outcome: "ok", rawLength: raw.length });
+			return finish("ok");
 		}
 
 		attempts.push({
 			iter,
-			attempt: outer,
+			attempt,
 			outcome: "validation-failed",
 			rawLength: raw.length,
 			validationErrors: validation.errors.map(summariseValidationError),
 		});
-		correctiveFeedback = buildCorrectiveFeedback(validation.errors);
-		prevAssistantRaw = raw;
+		messages = [...freshConversation, ...repairTurns(raw, validation.errors)];
 	}
 
-	return {
-		iter,
-		settingA,
-		settingB,
-		theme,
-		objectiveTypes,
-		finalOutcome: "exhausted",
-		attempts,
-		totalCostUsd,
-	};
+	return finish("exhausted");
 }
 
 function tally(results: IterationResult[]): {
@@ -316,8 +260,9 @@ function tally(results: IterationResult[]): {
 	avgAttemptsToSuccess: number;
 	totalCostUsd: number;
 } {
-	const ruleHistogram: Record<string, number> = {};
-	const retryUnitHistogram: Record<string, number> = {};
+	const validationErrors = results
+		.flatMap((r) => r.attempts)
+		.flatMap((a) => a.validationErrors ?? []);
 	let successOnFirst = 0;
 	let successAfterRetry = 0;
 	let exhausted = 0;
@@ -338,14 +283,6 @@ function tally(results: IterationResult[]): {
 		} else {
 			thrown++;
 		}
-		for (const a of r.attempts) {
-			if (!a.validationErrors) continue;
-			for (const v of a.validationErrors) {
-				ruleHistogram[v.rule] = (ruleHistogram[v.rule] ?? 0) + 1;
-				retryUnitHistogram[v.retryUnitKind] =
-					(retryUnitHistogram[v.retryUnitKind] ?? 0) + 1;
-			}
-		}
 	}
 
 	const successes = successOnFirst + successAfterRetry;
@@ -354,8 +291,10 @@ function tally(results: IterationResult[]): {
 		successAfterRetry,
 		exhausted,
 		thrown,
-		ruleHistogram,
-		retryUnitHistogram,
+		ruleHistogram: countOccurrences(validationErrors.map((v) => v.rule)),
+		retryUnitHistogram: countOccurrences(
+			validationErrors.map((v) => v.retryUnitKind),
+		),
 		avgAttemptsToSuccess:
 			successes > 0 ? attemptsToSuccessSum / successes : NaN,
 		totalCostUsd,
@@ -363,7 +302,7 @@ function tally(results: IterationResult[]): {
 }
 
 function formatHistogram(h: Record<string, number>): string {
-	const entries = Object.entries(h).sort((a, b) => b[1] - a[1]);
+	const entries = byDescendingCount(h);
 	if (entries.length === 0) return "  (none)";
 	return entries.map(([k, v]) => `  ${k}: ${v}`).join("\n");
 }
@@ -399,15 +338,14 @@ function logIterationResult(result: IterationResult, elapsedSec: string): void {
 
 async function runIterationLogged(iter: number): Promise<IterationResult> {
 	const startMs = Date.now();
+	const elapsedSec = () => ((Date.now() - startMs) / 1000).toFixed(1);
 	try {
 		const result = await runIteration(iter);
-		const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
-		logIterationResult(result, elapsed);
+		logIterationResult(result, elapsedSec());
 		return result;
 	} catch (err) {
-		const elapsed = ((Date.now() - startMs) / 1000).toFixed(1);
-		const message = err instanceof Error ? err.message : String(err);
-		console.log(`iter ${iter}: UNCAUGHT ${message} (${elapsed}s)`);
+		const message = errorMessage(err);
+		console.log(`iter ${iter}: UNCAUGHT ${message} (${elapsedSec()}s)`);
 		return {
 			iter,
 			settingA: "",
@@ -423,7 +361,7 @@ async function runIterationLogged(iter: number): Promise<IterationResult> {
 
 async function main(): Promise<void> {
 	console.log(
-		`Running ${ITERATIONS} iteration(s) against ${MODEL} (OUTER_BUDGET=${OUTER_BUDGET}, PARALLEL=${PARALLEL})`,
+		`Running ${ITERATIONS} iteration(s) against ${EVAL_MODEL} (OUTER_BUDGET=${OUTER_BUDGET}, PARALLEL=${PARALLEL})`,
 	);
 	const results: IterationResult[] = [];
 
@@ -458,16 +396,10 @@ async function main(): Promise<void> {
 	console.log("\nvalidation errors by retryUnit:");
 	console.log(formatHistogram(t.retryUnitHistogram));
 
-	const __dirname = path.dirname(fileURLToPath(import.meta.url));
-	const outDir = path.resolve(
-		__dirname,
-		"../../docs/evals/content-pack-flakiness",
-	);
-	fs.mkdirSync(outDir, { recursive: true });
 	const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-	const jsonPath = path.join(outDir, `${stamp}.json`);
-	fs.writeFileSync(
-		jsonPath,
+	const jsonPath = writeReport(
+		"content-pack-flakiness",
+		`${stamp}.json`,
 		JSON.stringify({ summary: t, iterations: results }, null, 2),
 	);
 	console.log(`\nwrote: ${jsonPath}`);

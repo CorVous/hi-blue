@@ -1,420 +1,214 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 import {
 	activePackOf,
 	CARDINAL_DIRECTIONS,
 	type CardinalDirection,
-	collectPageErrors,
-	expectNoPageErrors,
+	cellOneStepFrom,
+	expectListingShowsVistaFrom,
+	findRequestForDaemon,
+	fulfillSse,
 	type GridPosition,
-	getAiHandles,
 	goToGame,
-	inRoom,
 	inVista,
-	isJsonModeRequest,
+	isGameplayRequest,
+	isOpenRoomCell,
 	isRequestForDaemon,
-	listingLabels,
+	messageContents,
 	obstacleCellsOf,
-	type ParsedBody,
-	parseRequestBody,
-	positionsEqual,
-	RELATIVE_DIRECTION_WORDS,
+	playRoundAfterReload,
 	readActiveSessionEngine,
+	readDaemonFile,
+	reloadIntoGame,
+	reloadWithEditedEngine,
+	requireActiveSessionId,
+	routeChatCompletions,
 	type SealedEngine,
-	SSE_HEADERS,
-	sectionBetween,
-	stepDelta,
+	sendMessage,
+	sseBody,
 	stubChatCompletions,
+	testExpectingNoPageErrors as test,
 	toolCallSseBody,
-	vistaCells,
 	waitForRound,
-	writeActiveSessionEngine,
 } from "./helpers";
 
 const FIRST_ROUND_AFTER_RELOAD = 0;
 
-function stubReplySseBody(): string {
-	const chunk = JSON.stringify({
-		choices: [{ delta: { content: "stub reply" }, finish_reason: null }],
-	});
-	return `data: ${chunk}\n\ndata: [DONE]\n\n`;
-}
+const REPLY_THAT_LOGS_NOTHING = sseBody({
+	choices: [{ delta: { content: "stub reply" } }],
+});
 
-function cellOneStepFrom(
-	start: GridPosition,
-	direction: CardinalDirection,
-): GridPosition {
-	const delta = stepDelta(direction);
-	return { row: start.row + delta.drow, col: start.col + delta.dcol };
-}
+type SpatialByDaemon = SealedEngine["personaSpatial"];
 
-function cellOneStepBehind(
-	start: GridPosition,
-	direction: CardinalDirection,
-): GridPosition {
-	const delta = stepDelta(direction);
-	return { row: start.row - delta.drow, col: start.col - delta.dcol };
-}
-
-function isOpenRoomCell(
-	cell: GridPosition,
-	obstacles: GridPosition[],
-): boolean {
-	return inRoom(cell) && !obstacles.some((o) => positionsEqual(o, cell));
-}
-
-interface PersonaSpatial {
-	position: GridPosition;
-}
-
-interface DirectPlan {
-	kind: "direct";
+interface Step {
 	actorId: string;
 	direction: CardinalDirection;
-	witnessId: string;
-	roundAtDispatch: number;
+	start: GridPosition;
+	destination: GridPosition;
 }
 
-interface PatchPlan {
-	kind: "patch";
-	actorId: string;
-	direction: CardinalDirection;
+interface WalkPlan extends Step {
 	witnessId: string;
-	witnessNewPosition: GridPosition;
-	roundAtDispatch: typeof FIRST_ROUND_AFTER_RELOAD;
+	witnessPosition: GridPosition;
 }
 
-type WalkPlan = DirectPlan | PatchPlan;
-
-function findDirectPlan(
-	spatials: Record<string, PersonaSpatial>,
+function legalSteps(
+	spatials: SpatialByDaemon,
 	obstacles: GridPosition[],
-	roundAtDispatch: number,
-): DirectPlan | null {
-	const aiIds = Object.keys(spatials);
+): Step[] {
+	return Object.entries(spatials).flatMap(([actorId, { position: start }]) =>
+		CARDINAL_DIRECTIONS.map((direction) => ({
+			actorId,
+			direction,
+			start,
+			destination: cellOneStepFrom(start, direction),
+		})).filter(({ destination }) => isOpenRoomCell(destination, obstacles)),
+	);
+}
 
-	for (const actorId of aiIds) {
-		const actorSpatial = spatials[actorId];
-		if (!actorSpatial) continue;
-
-		for (const direction of CARDINAL_DIRECTIONS) {
-			const actorDestination = cellOneStepFrom(
-				actorSpatial.position,
-				direction,
-			);
-			if (!isOpenRoomCell(actorDestination, obstacles)) continue;
-
-			for (const witnessId of aiIds) {
-				if (witnessId === actorId) continue;
-				const witnessSpatial = spatials[witnessId];
-				if (!witnessSpatial) continue;
-				if (inVista(witnessSpatial.position, actorDestination)) {
-					return {
-						kind: "direct",
-						actorId,
-						direction,
-						witnessId,
-						roundAtDispatch,
-					};
-				}
+function findStepSomeoneAlreadySees(
+	steps: Step[],
+	spatials: SpatialByDaemon,
+): WalkPlan | null {
+	for (const step of steps) {
+		for (const [witnessId, { position }] of Object.entries(spatials)) {
+			if (witnessId === step.actorId) continue;
+			if (inVista(position, step.destination)) {
+				return { ...step, witnessId, witnessPosition: position };
 			}
 		}
 	}
 	return null;
 }
 
-function findWitnessRelocationPlan(
-	spatials: Record<string, PersonaSpatial>,
+function cellBehind({ start, destination }: Step): GridPosition {
+	return {
+		row: 2 * start.row - destination.row,
+		col: 2 * start.col - destination.col,
+	};
+}
+
+function findStepWithRoomForAWitnessBehind(
+	steps: Step[],
+	spatials: SpatialByDaemon,
 	obstacles: GridPosition[],
-): PatchPlan | null {
-	const aiIds = Object.keys(spatials);
-
-	for (const actorId of aiIds) {
-		const actorSpatial = spatials[actorId];
-		if (!actorSpatial) continue;
-
-		for (const direction of CARDINAL_DIRECTIONS) {
-			const actorDestination = cellOneStepFrom(
-				actorSpatial.position,
-				direction,
-			);
-			if (!isOpenRoomCell(actorDestination, obstacles)) continue;
-
-			const cellBehindActor = cellOneStepBehind(
-				actorSpatial.position,
-				direction,
-			);
-
-			for (const witnessId of aiIds) {
-				if (witnessId === actorId) continue;
-				if (!isOpenRoomCell(cellBehindActor, obstacles)) continue;
-				const occupiedByAnotherDaemon = aiIds.some(
-					(otherId) =>
-						otherId !== witnessId &&
-						spatials[otherId] &&
-						positionsEqual(
-							(spatials[otherId] as PersonaSpatial).position,
-							cellBehindActor,
-						),
-				);
-				if (occupiedByAnotherDaemon) continue;
-
-				if (!inVista(cellBehindActor, actorDestination)) continue;
-
-				return {
-					kind: "patch",
-					actorId,
-					direction,
-					witnessId,
-					witnessNewPosition: cellBehindActor,
-					roundAtDispatch: FIRST_ROUND_AFTER_RELOAD,
-				};
-			}
+): WalkPlan | null {
+	for (const step of steps) {
+		const witnessPosition = cellBehind(step);
+		const witnessId = Object.keys(spatials).find((id) => id !== step.actorId);
+		if (witnessId && isOpenRoomCell(witnessPosition, obstacles)) {
+			return { ...step, witnessId, witnessPosition };
 		}
 	}
 	return null;
 }
 
-async function routeGoToolCallToActorOnly(
-	page: Page,
-	actorName: string,
-	actorSseBody: string,
-): Promise<void> {
-	await page.route("**/v1/chat/completions", async (route, request) => {
-		const body = parseRequestBody(request);
-
-		if (isJsonModeRequest(body)) {
-			await route.fallback();
-			return;
-		}
-
-		await route.fulfill({
-			status: 200,
-			headers: SSE_HEADERS,
-			body: isRequestForDaemon(body, actorName)
-				? actorSseBody
-				: stubReplySseBody(),
-		});
-	});
-}
-
-async function reloadIntoRestoredSession(page: Page): Promise<void> {
-	await page.reload();
-	await expect(page.locator("#composer")).toBeVisible();
+function planWitnessedStep(
+	spatials: SpatialByDaemon,
+	obstacles: GridPosition[],
+): WalkPlan {
+	const steps = legalSteps(spatials, obstacles);
+	const plan =
+		findStepSomeoneAlreadySees(steps, spatials) ??
+		findStepWithRoomForAWitnessBehind(steps, spatials, obstacles);
+	if (!plan) {
+		throw new Error(
+			`Could not find any walk another Daemon can witness.\n` +
+				`Spatial layout: ${JSON.stringify(spatials, null, 2)}\n` +
+				`Obstacles: ${JSON.stringify(obstacles, null, 2)}`,
+		);
+	}
+	return plan;
 }
 
 test("live go tool-call produces witnessed-event that survives reload and appears in witness system prompt", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
+	const { ids, names } = await goToGame(page);
 
-	const { ids, names } = await goToGame(page, { sse: ["stub reply"] });
-	await expect(page.locator("#composer")).toBeVisible();
-
-	const storageInfo = await readActiveSessionEngine(page);
-	const engineData: SealedEngine = storageInfo.sealed;
-
-	const initialSpatial = engineData.personaSpatial as
-		| Record<string, PersonaSpatial>
-		| undefined;
-	if (!initialSpatial || Object.keys(initialSpatial).length === 0)
+	const sessionId = await requireActiveSessionId(page);
+	const created = await readActiveSessionEngine(page);
+	const createdPack = activePackOf(created);
+	if (Object.keys(created.personaSpatial ?? {}).length === 0)
 		throw new Error("No initial spatial data in engine.dat");
 
-	const initialPack = activePackOf(engineData);
-	if (!initialPack) throw new Error("No active content pack in engine.dat");
-	const obstaclePositions = obstacleCellsOf(initialPack);
-	const wallName = initialPack.wallName;
+	const plan = planWitnessedStep(
+		created.personaSpatial,
+		obstacleCellsOf(createdPack),
+	);
+	const { actorId, direction, witnessId } = plan;
+	const nameOf = (aiId: string): string => {
+		const name = names[ids.indexOf(aiId)];
+		if (!name) throw new Error(`Could not resolve a name for ${aiId}`);
+		return name;
+	};
+	const actorName = nameOf(actorId);
+	const witnessName = nameOf(witnessId);
 
-	const plan: WalkPlan | null =
-		findDirectPlan(
-			initialSpatial,
-			obstaclePositions,
-			FIRST_ROUND_AFTER_RELOAD,
-		) ?? findWitnessRelocationPlan(initialSpatial, obstaclePositions);
+	await reloadWithEditedEngine(page, (sealed) => {
+		const witness = sealed.personaSpatial[witnessId];
+		if (!witness) throw new Error(`No position for ${witnessId}`);
+		witness.position = plan.witnessPosition;
+	});
 
-	if (!plan) {
-		throw new Error(
-			`Could not find any valid walk plan (direct or patch).\n` +
-				`Spatial layout: ${JSON.stringify(initialSpatial, null, 2)}\n` +
-				`Obstacles: ${JSON.stringify(obstaclePositions, null, 2)}\n` +
-				`AI ids: ${JSON.stringify(ids)}`,
-		);
-	}
-
-	const { actorId, direction, witnessId, roundAtDispatch } = plan;
-	const actorName = names[ids.indexOf(actorId as (typeof ids)[number])];
-	const witnessName = names[ids.indexOf(witnessId as (typeof ids)[number])];
-
-	if (!actorName || !witnessName) {
-		throw new Error(
-			`Could not resolve names: actorId=${actorId}, witnessId=${witnessId}, ` +
-				`ids=${JSON.stringify(ids)}, names=${JSON.stringify(names)}`,
-		);
-	}
-
-	if (plan.kind === "patch") {
-		const witnessSpatial = engineData.personaSpatial[witnessId];
-		if (!witnessSpatial) {
-			throw new Error(`No spatial state for ${witnessId} in engine.dat`);
-		}
-		witnessSpatial.position = plan.witnessNewPosition;
-		await writeActiveSessionEngine(page, storageInfo.sessionId, engineData);
-	}
-
-	const actorStart = initialSpatial[actorId]?.position;
-	if (!actorStart) throw new Error(`No initial position for ${actorId}`);
-	const actorDestination = cellOneStepFrom(actorStart, direction);
-
-	await reloadIntoRestoredSession(page);
-
-	await stubChatCompletions(page, () => ["stub reply"]);
-
-	await routeGoToolCallToActorOnly(
-		page,
-		actorName,
-		toolCallSseBody("go", { direction }),
+	await routeChatCompletions(page, isGameplayRequest, (route, body) =>
+		fulfillSse(
+			route,
+			isRequestForDaemon(body, actorName)
+				? toolCallSseBody("go", { direction })
+				: REPLY_THAT_LOGS_NOTHING,
+		),
 	);
 
-	await page.locator("#prompt").fill(`*${actorName} go ${direction}!`);
-	await expect(page.locator("#send")).toBeEnabled({ timeout: 15_000 });
-	await page.locator("#send").click();
+	await sendMessage(page, `*${actorName} go ${direction}!`, {
+		timeout: 15_000,
+	});
 
-	await waitForRound(page, storageInfo.sessionId, roundAtDispatch + 1);
+	await waitForRound(page, sessionId, FIRST_ROUND_AFTER_RELOAD + 1);
 
-	const witnessedStep = await page.evaluate(
-		({ sid, wId, aId }: { sid: string; wId: string; aId: string }) => {
-			const key = `hi-blue:sessions/${sid}/${wId}.txt`;
-			const raw = localStorage.getItem(key);
-			if (!raw) return { found: false, entry: null, log: [] as unknown[] };
-			const df = JSON.parse(raw) as {
-				conversationLog: Array<{
-					kind: string;
-					actor?: string;
-					actionKind?: string;
-					direction?: string;
-				}>;
-			};
-			const log = df.conversationLog;
-			const entry =
-				log.find((e) => e.kind === "witnessed-event" && e.actor === aId) ??
-				null;
-			return { found: entry !== null, entry, log };
-		},
-		{ sid: storageInfo.sessionId, wId: witnessId, aId: actorId },
+	const { conversationLog } = await readDaemonFile(page, sessionId, witnessId);
+	const witnessedStep = conversationLog.find(
+		(entry) => entry.kind === "witnessed-event" && entry.actor === actorId,
 	);
-
 	expect(
-		witnessedStep.found,
+		witnessedStep,
 		`Expected a witnessed-event entry in witness's DaemonFile before reload. ` +
-			`conversationLog: ${JSON.stringify(witnessedStep.log, null, 2)}`,
-	).toBe(true);
-
+			`conversationLog: ${JSON.stringify(conversationLog, null, 2)}`,
+	).toBeDefined();
 	expect(
-		witnessedStep.entry?.actionKind,
+		witnessedStep?.actionKind,
 		"the witnessed event must record the observable action kind",
 	).toBe("go");
 	expect(
-		witnessedStep.entry?.direction,
+		witnessedStep?.direction,
 		`the witnessed movement must record the cardinal step ` +
-			`(planned ${direction}); entry: ${JSON.stringify(witnessedStep.entry)}`,
+			`(planned ${direction}); entry: ${JSON.stringify(witnessedStep)}`,
 	).toBe(direction);
 
-	await reloadIntoRestoredSession(page);
+	await reloadIntoGame(page);
+	await stubChatCompletions(page);
+	const daemonRequests = await playRoundAfterReload(page, { timeout: 15_000 });
 
-	const capturedBodies: ParsedBody[] = [];
-	await stubChatCompletions(page, (request) => {
-		capturedBodies.push(parseRequestBody(request));
-		return ["stub reply"];
-	});
+	const witnessPrompt = messageContents(
+		findRequestForDaemon(daemonRequests, witnessName),
+	).join("\n");
+	const actorPrompt = messageContents(
+		findRequestForDaemon(daemonRequests, actorName),
+	).join("\n");
 
-	const { names: reloadNames } = await getAiHandles(page);
-
-	await page.locator("#prompt").fill(`*${reloadNames[0]} hi`);
-	await expect(page.locator("#send")).toBeEnabled({ timeout: 15_000 });
-	await page.locator("#send").click();
-
-	await expect
-		.poll(() => capturedBodies.length, { timeout: 30_000 })
-		.toBeGreaterThanOrEqual(3);
-
-	const findBodyForDaemon = (daemonName: string): ParsedBody =>
-		capturedBodies.find((body) => isRequestForDaemon(body, daemonName)) ?? null;
-
-	const witnessBody = findBodyForDaemon(witnessName);
-	const actorBody = findBodyForDaemon(actorName);
-
+	const expectedLine = `[Round ${FIRST_ROUND_AFTER_RELOAD}] You watch *${actorId} walk ${direction}.`;
 	expect(
-		witnessBody,
-		`No request body found for witness (${witnessName}). ` +
-			`Captured ${capturedBodies.length} bodies. ` +
-			`actorId=${actorId} witnessId=${witnessId}`,
-	).not.toBeNull();
-
-	expect(
-		actorBody,
-		`No request body found for actor (${actorName}). ` +
-			`Captured ${capturedBodies.length} bodies.`,
-	).not.toBeNull();
-
-	const expectedLine = `[Round ${roundAtDispatch}] You watch *${actorId} walk ${direction}.`;
-
-	const witnessAllContent = (
-		witnessBody as { messages: Array<{ content: string | null }> }
-	).messages
-		.map((m) => (typeof m.content === "string" ? m.content : ""))
-		.join("\n");
-
-	expect(
-		witnessAllContent,
+		witnessPrompt,
 		`Expected witnessed-event line not found in witness messages. ` +
-			`Expected: "${expectedLine}"\n` +
-			`plan: ${JSON.stringify(plan)}\n` +
-			`actorId=${actorId} direction=${direction} witnessId=${witnessId}`,
+			`plan: ${JSON.stringify(plan)}`,
 	).toContain(expectedLine);
-
-	const actorAllContent = (
-		actorBody as { messages: Array<{ content: string | null }> }
-	).messages
-		.map((m) => (typeof m.content === "string" ? m.content : ""))
-		.join("\n");
-
 	expect(
-		actorAllContent,
+		actorPrompt,
 		"Actor must not have the witnessed-event line in their messages",
 	).not.toContain(expectedLine);
 
-	const actorListing = sectionBetween(
-		actorAllContent,
-		"<what_you_see>",
-		"</what_you_see>",
+	expectListingShowsVistaFrom(
+		actorPrompt,
+		plan.destination,
+		createdPack.wallName,
 	);
-	const actorVista = vistaCells(actorDestination).filter(
-		(cell) => !cell.isOwnCell,
-	);
-
-	expect(
-		listingLabels(actorListing),
-		`Expected the 12 non-own cells of the Vista at ` +
-			`(${actorDestination.row}, ${actorDestination.col}).\nListing:\n${actorListing}`,
-	).toHaveLength(actorVista.length);
-
-	expect(
-		new Set(listingLabels(actorListing)),
-		`Expected exactly the cells of the radius-2 Vista at ` +
-			`(${actorDestination.row}, ${actorDestination.col}).\nListing:\n${actorListing}`,
-	).toEqual(new Set(actorVista.map((cell) => cell.label)));
-
-	for (const cell of actorVista) {
-		if (!cell.isWall) continue;
-		expect(
-			actorListing,
-			`Out-of-bounds cell "${cell.label}" must be listed as a Wall`,
-		).toContain(`- ${cell.label}: ${wallName}`);
-	}
-
-	expect(
-		actorListing,
-		"A Daemon's listing must not phrase anything relative to an orientation",
-	).not.toMatch(RELATIVE_DIRECTION_WORDS);
-
-	await expectNoPageErrors(page, pageErrors);
 });

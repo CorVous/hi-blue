@@ -1,6 +1,7 @@
 import {
 	applyDirection,
 	CARDINAL_DIRECTIONS,
+	type CardinalDirection,
 	inBounds,
 	isGridPosition,
 	positionsEqual,
@@ -58,14 +59,29 @@ export function pickableEntities(entities: WorldEntity[]): WorldEntity[] {
 	);
 }
 
+export function itemsHeldBy(
+	entities: WorldEntity[],
+	aiId: AiId,
+): WorldEntity[] {
+	return pickableEntities(entities).filter((item) => item.holder === aiId);
+}
+
 export function obstaclePositions(entities: WorldEntity[]): GridPosition[] {
-	return entities
-		.filter((e) => e.kind === "obstacle")
-		.map((e) => {
-			const h = e.holder;
-			return isGridPosition(h) ? h : null;
-		})
-		.filter((pos): pos is GridPosition => pos !== null);
+	return entities.flatMap(({ kind, holder }) =>
+		kind === "obstacle" && isGridPosition(holder) ? [holder] : [],
+	);
+}
+
+export function stepObstruction(
+	entities: WorldEntity[],
+	from: GridPosition,
+	direction: CardinalDirection,
+): "out-of-bounds" | "obstacle" | null {
+	const next = applyDirection(from, direction);
+	if (!inBounds(next)) return "out-of-bounds";
+	return obstaclePositions(entities).some((o) => positionsEqual(o, next))
+		? "obstacle"
+		: null;
 }
 
 function cloneToolWithEnums(
@@ -76,45 +92,35 @@ function cloneToolWithEnums(
 	if (!base)
 		throw new Error(`Tool "${toolName}" not found in TOOL_DEFINITIONS`);
 
-	const cloned: OpenAiTool = {
+	const { name, description, parameters } = base.function;
+	return {
 		type: "function",
 		function: {
-			name: base.function.name,
-			description: base.function.description,
+			name,
+			description,
 			parameters: {
-				type: base.function.parameters.type,
+				type: parameters.type,
 				properties: Object.fromEntries(
-					Object.entries(base.function.parameters.properties).map(
-						([key, prop]) => [
-							key,
-							{
-								...prop,
-								...(enumOverrides[key] !== undefined
-									? { enum: enumOverrides[key] }
-									: {}),
-							},
-						],
-					),
+					Object.entries(parameters.properties).map(([key, prop]) => {
+						const values = enumOverrides[key];
+						return [key, values ? { ...prop, enum: values } : { ...prop }];
+					}),
 				),
-				required: [...base.function.parameters.required],
+				required: [...parameters.required],
 				additionalProperties: false,
 			},
 		},
 	};
-	return cloned;
 }
 
 export function disabledToolsFor(
 	activeComplications: ActiveComplication[],
 	aiId: AiId,
 ): Set<ToolName> {
-	return new Set<ToolName>(
-		activeComplications
-			.filter(
-				(c): c is Extract<ActiveComplication, { kind: "tool_disable" }> =>
-					c.kind === "tool_disable" && c.target === aiId,
-			)
-			.map((c) => c.tool),
+	return new Set(
+		activeComplications.flatMap((c) =>
+			c.kind === "tool_disable" && c.target === aiId ? [c.tool] : [],
+		),
 	);
 }
 
@@ -184,7 +190,7 @@ function toolTargetCandidates(
 	const actorSpatial = game.personaSpatial[aiId];
 	const { entities } = game.world;
 	const pickable = pickableEntities(entities);
-	const held = pickable.filter((item) => item.holder === aiId);
+	const held = itemsHeldBy(entities, aiId);
 
 	switch (tool) {
 		case "pick_up":
@@ -254,7 +260,6 @@ export function availableTools(
 ): OpenAiTool[] {
 	const disabledTools = disabledToolsFor(activeComplications, aiId);
 	const actorSpatial = game.personaSpatial[aiId];
-	const obstacles = obstaclePositions(game.world.entities);
 
 	const tools: OpenAiTool[] = [];
 
@@ -268,12 +273,14 @@ export function availableTools(
 	}
 
 	if (actorSpatial && !disabledTools.has("go")) {
-		const legalDirections = CARDINAL_DIRECTIONS.filter((cardinal) => {
-			const next = applyDirection(actorSpatial.position, cardinal);
-			if (!inBounds(next)) return false;
-			if (obstacles.some((o) => positionsEqual(o, next))) return false;
-			return true;
-		});
+		const legalDirections = CARDINAL_DIRECTIONS.filter(
+			(direction) =>
+				stepObstruction(
+					game.world.entities,
+					actorSpatial.position,
+					direction,
+				) === null,
+		);
 		if (legalDirections.length > 0) {
 			tools.push(cloneToolWithEnums("go", { direction: legalDirections }));
 		}

@@ -22,9 +22,7 @@ export interface RoundTurnResult {
 }
 
 export type LifecyclePhase =
-	| { phase: "started"; daemonId?: string }
-	| { phase: "first-token"; daemonId?: string }
-	| { phase: "completed"; daemonId?: string }
+	| { phase: "started" | "first-token" | "completed"; daemonId?: string }
 	| { phase: "errored"; daemonId?: string; error: unknown };
 
 export interface RoundLLMProvider {
@@ -35,6 +33,13 @@ export interface RoundLLMProvider {
 		daemonId?: string,
 		onLifecycle?: (event: LifecyclePhase) => void,
 	): Promise<RoundTurnResult>;
+}
+
+export function lifecycleReporter(
+	daemonId: string | undefined,
+	onLifecycle: ((event: LifecyclePhase) => void) | undefined,
+): (event: LifecyclePhase) => void {
+	return (event) => onLifecycle?.(daemonId ? { ...event, daemonId } : event);
 }
 
 type MockRoundResult =
@@ -65,22 +70,17 @@ export class MockRoundLLMProvider implements RoundLLMProvider {
 		daemonId?: string,
 		onLifecycle?: (event: LifecyclePhase) => void,
 	): Promise<RoundTurnResult> {
+		const report = lifecycleReporter(daemonId, onLifecycle);
 		try {
 			this.calls.push({ messages, tools });
-			onLifecycle?.(
-				daemonId ? { phase: "started", daemonId } : { phase: "started" },
-			);
+			report({ phase: "started" });
 
 			const raw =
 				this.results[this.nextResultIndex % this.results.length] ??
 				({ assistantText: "", toolCalls: [] } satisfies RoundTurnResult);
 			this.nextResultIndex++;
 
-			onLifecycle?.(
-				daemonId
-					? { phase: "first-token", daemonId }
-					: { phase: "first-token" },
-			);
+			report({ phase: "first-token" });
 
 			let result: RoundTurnResult;
 			if (typeof raw === "string") {
@@ -94,16 +94,10 @@ export class MockRoundLLMProvider implements RoundLLMProvider {
 				result = raw;
 			}
 
-			onLifecycle?.(
-				daemonId ? { phase: "completed", daemonId } : { phase: "completed" },
-			);
+			report({ phase: "completed" });
 			return result;
 		} catch (error) {
-			onLifecycle?.(
-				daemonId
-					? { phase: "errored", daemonId, error }
-					: { phase: "errored", error },
-			);
+			report({ phase: "errored", error });
 			throw error;
 		}
 	}

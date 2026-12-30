@@ -17,27 +17,20 @@ export interface GridPosition {
 	col: number;
 }
 
-function directionDelta(dir: CardinalDirection): {
-	drow: number;
-	dcol: number;
-} {
-	switch (dir) {
-		case "north":
-			return { drow: -1, dcol: 0 };
-		case "south":
-			return { drow: 1, dcol: 0 };
-		case "east":
-			return { drow: 0, dcol: 1 };
-		case "west":
-			return { drow: 0, dcol: -1 };
-	}
-}
+const DIRECTION_DELTA: Readonly<
+	Record<CardinalDirection, { drow: number; dcol: number }>
+> = {
+	north: { drow: -1, dcol: 0 },
+	south: { drow: 1, dcol: 0 },
+	east: { drow: 0, dcol: 1 },
+	west: { drow: 0, dcol: -1 },
+};
 
 export function applyDirection(
 	pos: GridPosition,
 	dir: CardinalDirection,
 ): GridPosition {
-	const { drow, dcol } = directionDelta(dir);
+	const { drow, dcol } = DIRECTION_DELTA[dir];
 	return { row: pos.row + drow, col: pos.col + dcol };
 }
 

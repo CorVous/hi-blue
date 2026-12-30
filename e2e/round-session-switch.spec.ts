@@ -1,105 +1,80 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
 	activeSessionId,
-	collectPageErrors,
-	expectNoPageErrors,
+	expectView,
 	goToGame,
+	type HeldChatCompletions,
 	holdChatCompletions,
 	isGameplayRequest,
+	loadSeededSession,
+	NO_LIMIT_BUT_THE_TEST_TIMEOUT,
+	readSessionMeta,
+	requireActiveSessionId,
+	rowButton,
 	seedOkSession,
-	sessionFileKey,
+	sendMessage,
+	sessionRow,
+	testExpectingNoPageErrors as test,
 	waitForRound,
+	waitForRoundSettled,
 } from "./helpers";
 
 const SESSION_B = "0xBBBB";
 const ROUND_A_REPLY = "ROUNDAREPLY";
 
-async function readMetaRound(page: Page, id: string): Promise<number | null> {
-	return page.evaluate(
-		(metaKey) => {
-			const raw = localStorage.getItem(metaKey);
-			return raw === null ? null : (JSON.parse(raw) as { round: number }).round;
-		},
-		sessionFileKey(id, "meta.json"),
-	);
+async function startHeldRound(
+	page: Page,
+): Promise<{ sessionA: string; turn: HeldChatCompletions }> {
+	const { names } = await goToGame(page, { sse: [ROUND_A_REPLY] });
+	expect(await activeSessionId(page)).not.toBeNull();
+	const sessionA = await requireActiveSessionId(page);
+	const turn = await holdChatCompletions(page, isGameplayRequest, {
+		holdFirst: 1,
+	});
+
+	await sendMessage(page, `*${names[0]} hello`, NO_LIMIT_BUT_THE_TEST_TIMEOUT);
+	await expect.poll(turn.requestCount).toBe(1);
+	return { sessionA, turn };
 }
 
 test("a round still running when the player loads another session is saved to its own session", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
-	const { names } = await goToGame(page, { sse: [ROUND_A_REPLY] });
-	const sessionA = await activeSessionId(page);
-	expect(sessionA).not.toBeNull();
-	const turn = await holdChatCompletions(page, isGameplayRequest, {
-		holdFirst: 1,
-	});
-
-	await page.fill("#prompt", `*${names[0]} hello`);
-	await page.click("#send");
-	await expect.poll(turn.requestCount).toBe(1);
+	const { sessionA, turn } = await startHeldRound(page);
 
 	await seedOkSession(page, SESSION_B);
-	await page.locator("#sessions-icon").click();
-	const rowB = page.locator(`.session-row[data-session-id="${SESSION_B}"]`);
-	await rowB.locator(".ops button", { hasText: "[ load ]" }).click();
-	await expect(page.locator('main[data-view="game"]')).toBeAttached();
-	await expect(page.locator("#panels")).toContainText("Red");
+	await loadSeededSession(page, SESSION_B);
 
 	turn.release();
-	await waitForRound(page, sessionA ?? "", 1);
-	await expect(page.locator("#stage")).not.toHaveAttribute(
-		"data-round-in-flight",
-		/.*/,
-		{ timeout: 15_000 },
-	);
+	await waitForRound(page, sessionA, 1);
+	await waitForRoundSettled(page, { timeout: 15_000 });
 
 	await expect(page.locator("#panels")).not.toContainText(ROUND_A_REPLY);
 	await expect(page.locator("#endgame")).toBeHidden();
 	await expect(page.locator("#round-error")).toBeHidden();
 	expect(await activeSessionId(page)).toBe(SESSION_B);
-	expect(await readMetaRound(page, SESSION_B)).toBe(0);
+	expect((await readSessionMeta(page, SESSION_B))?.round).toBe(0);
 
 	await page.locator("#sessions-icon").click();
-	const rowA = page.locator(`.session-row[data-session-id="${sessionA}"]`);
-	await rowA.locator(".ops button", { hasText: "[ load ]" }).click();
+	await rowButton(sessionRow(page, sessionA), "load").click();
 	await expect(page.locator("#panels")).toContainText(ROUND_A_REPLY);
-
-	await expectNoPageErrors(page, pageErrors);
 });
 
 test("a round still running when the player removes its session is dropped", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
-	const { names } = await goToGame(page, { sse: [ROUND_A_REPLY] });
-	const sessionA = await activeSessionId(page);
-	const turn = await holdChatCompletions(page, isGameplayRequest, {
-		holdFirst: 1,
-	});
-
-	await page.fill("#prompt", `*${names[0]} hello`);
-	await page.click("#send");
-	await expect.poll(turn.requestCount).toBe(1);
+	const { sessionA, turn } = await startHeldRound(page);
 
 	await page.locator("#sessions-icon").click();
-	const rowA = page.locator(`.session-row[data-session-id="${sessionA}"]`);
-	await rowA.locator(".ops button", { hasText: "[ rm ]" }).click();
-	await rowA.locator(".ops button", { hasText: "[ confirm rm ]" }).click();
+	const rowA = sessionRow(page, sessionA);
+	await rowButton(rowA, "rm").click();
+	await rowButton(rowA, "confirm rm").click();
 	await expect(rowA).toHaveCount(0);
 
 	turn.release();
-	await expect(page.locator("#stage")).not.toHaveAttribute(
-		"data-round-in-flight",
-		/.*/,
-		{ timeout: 15_000 },
-	);
-	await expect.poll(() => turn.requestCount()).toBe(3);
-	expect(await readMetaRound(page, sessionA ?? "")).toBeNull();
-	await expect(page.locator('main[data-view="sessions"]')).toBeAttached();
+	await waitForRoundSettled(page, { timeout: 15_000 });
+	await expect.poll(turn.requestCount).toBe(3);
+	expect(await readSessionMeta(page, sessionA)).toBeNull();
+	await expectView(page, "sessions");
 	await expect(page.locator("#persistence-warning")).toBeHidden();
-
-	await expectNoPageErrors(page, pageErrors);
 });

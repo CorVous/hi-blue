@@ -4,7 +4,7 @@ const MENTION_SIGIL = "*";
 const MENTION_PATTERN = /(?:^|\s)\*([A-Za-z0-9]+)/g;
 const TRAILING_PUNCTUATION = /[.,!?;:]/;
 
-export interface MentionMatch {
+interface MentionMatch {
 	aiId: AiId;
 	start: number;
 	nameEnd: number;
@@ -20,9 +20,8 @@ export function findFirstMention(
 		if (!mentionedName) continue;
 		const id = personaNamesToId.get(mentionedName.toLowerCase());
 		if (id !== undefined) {
-			const matchEnd = (match.index ?? 0) + match[0].length;
-			const start = matchEnd - mentionedName.length - MENTION_SIGIL.length;
-			const nameEnd = matchEnd;
+			const nameEnd = (match.index ?? 0) + match[0].length;
+			const start = nameEnd - mentionedName.length - MENTION_SIGIL.length;
 			const end = TRAILING_PUNCTUATION.test(text[nameEnd] ?? "")
 				? nameEnd + 1
 				: nameEnd;
@@ -45,48 +44,33 @@ export function applyAddresseeChange({
 	personaNamesToId: ReadonlyMap<string, AiId>;
 	personas: Record<AiId, { name: string }>;
 }): { text: string; selectionStart: number } {
-	let foundAtStart = -1;
-	let foundNameEnd = -1;
+	const newName = personas[targetPersona]?.name ?? targetPersona;
+	const newMention = `${MENTION_SIGIL}${newName}`;
+	const mention = findFirstMention(text, personaNamesToId);
 
-	for (const match of text.matchAll(MENTION_PATTERN)) {
-		const mentionedName = match[1];
-		if (!mentionedName) continue;
-		const id = personaNamesToId.get(mentionedName.toLowerCase());
-		if (id !== undefined) {
-			const atStart = (match.index ?? 0) + match[0].indexOf(MENTION_SIGIL);
-			foundAtStart = atStart;
-			foundNameEnd = atStart + MENTION_SIGIL.length + mentionedName.length;
-			break;
-		}
+	if (mention === null) {
+		const prefix = `${newMention} `;
+		return {
+			text: prefix + text,
+			selectionStart: (selectionStart ?? 0) + prefix.length,
+		};
 	}
 
-	if (foundAtStart !== -1) {
-		const newName = personas[targetPersona]?.name ?? targetPersona;
-		const atStart = foundAtStart;
-		const nameEnd = foundNameEnd;
-		const newText = `${text.slice(0, atStart)}${MENTION_SIGIL}${newName}${text.slice(nameEnd)}`;
-		const newMentionEnd = atStart + MENTION_SIGIL.length + newName.length;
-		const delta = newMentionEnd - nameEnd;
+	const { start, nameEnd } = mention;
+	const newText = text.slice(0, start) + newMention + text.slice(nameEnd);
+	const newMentionEnd = start + newMention.length;
 
-		let newCursor: number;
-		if (selectionStart === null) {
-			newCursor = newText.length;
-		} else if (selectionStart <= atStart) {
-			newCursor = selectionStart;
-		} else if (selectionStart >= nameEnd) {
-			newCursor = selectionStart + delta;
-		} else {
-			newCursor = newMentionEnd;
-		}
-
-		return { text: newText, selectionStart: newCursor };
+	let newCursor: number;
+	if (selectionStart === null) {
+		newCursor = newText.length;
+	} else if (selectionStart <= start) {
+		newCursor = selectionStart;
+	} else if (selectionStart >= nameEnd) {
+		newCursor = selectionStart + newMentionEnd - nameEnd;
 	} else {
-		const newName = personas[targetPersona]?.name ?? targetPersona;
-		const prefix = `${MENTION_SIGIL}${newName} `;
-		const newText = prefix + text;
-		const cursor = (selectionStart ?? 0) + prefix.length;
-		return { text: newText, selectionStart: cursor };
+		newCursor = newMentionEnd;
 	}
+	return { text: newText, selectionStart: newCursor };
 }
 
 function mapPersonas<P, K, V>(
@@ -148,7 +132,6 @@ export function splitMentionSegments(
 	const pushText = (chunk: string): void => {
 		if (chunk) segments.push({ kind: "text", text: chunk });
 	};
-	if (!text) return segments;
 	const mentionRegex = buildMentionRegex(personas);
 	if (!mentionRegex) {
 		pushText(text);

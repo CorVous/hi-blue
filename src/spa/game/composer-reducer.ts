@@ -19,70 +19,47 @@ export interface ComposerState {
 	lockedPanels: ReadonlySet<AiId>;
 }
 
-function lockoutErrorText(persona: { name: string }): string {
-	return `${persona.name} isn't reading right now`;
-}
-
-const NULL_VISUAL: Pick<
-	ComposerState,
-	"borderColor" | "panelHighlight" | "mentionHighlight"
-> = {
-	borderColor: null,
-	panelHighlight: null,
-	mentionHighlight: null,
-};
-
-export function deriveComposerState(input: ComposerInput): ComposerState {
-	const {
-		text,
-		lockouts,
-		personaNamesToId,
-		personaColors,
-		personaDisplayNames,
-	} = input;
-
-	const lockedPanels: Set<AiId> = new Set();
+export function deriveComposerState({
+	text,
+	lockouts,
+	personaNamesToId,
+	personaColors,
+	personaDisplayNames,
+}: ComposerInput): ComposerState {
+	const lockedPanels = new Set<AiId>();
 	for (const [aiId, locked] of lockouts) {
 		if (locked) lockedPanels.add(aiId);
 	}
 
-	const match = findFirstMention(text, personaNamesToId);
-	if (match === null) {
+	const mention = findFirstMention(text, personaNamesToId);
+	if (mention === null) {
 		return {
 			addressee: null,
 			sendEnabled: false,
-			...NULL_VISUAL,
+			borderColor: null,
+			panelHighlight: null,
+			mentionHighlight: null,
 			lockoutError: null,
 			lockedPanels,
 		};
 	}
 
-	const { aiId: addressee, start, nameEnd, end } = match;
+	const { aiId: addressee, start, nameEnd, end } = mention;
 	const bodyAfterMention = (text.slice(0, start) + text.slice(end)).trim();
 	const isAddresseeLocked = lockedPanels.has(addressee);
-	const sendEnabled = !isAddresseeLocked && bodyAfterMention.length > 0;
-
-	let lockoutError: string | null = null;
-	if (isAddresseeLocked) {
-		const displayName = personaDisplayNames.get(addressee);
-		if (displayName !== undefined) {
-			lockoutError = lockoutErrorText({ name: displayName });
-		}
-	}
-
+	const displayName = personaDisplayNames.get(addressee);
 	const color = personaColors.get(addressee) ?? null;
-	const borderColor = color;
-	const panelHighlight = addressee;
-	const mentionHighlight =
-		color != null ? { start, end: nameEnd, color } : null;
 
 	return {
 		addressee,
-		sendEnabled,
-		borderColor,
-		panelHighlight,
-		mentionHighlight,
-		lockoutError,
+		sendEnabled: !isAddresseeLocked && bodyAfterMention.length > 0,
+		borderColor: color,
+		panelHighlight: addressee,
+		mentionHighlight: color !== null ? { start, end: nameEnd, color } : null,
+		lockoutError:
+			isAddresseeLocked && displayName !== undefined
+				? `${displayName} isn't reading right now`
+				: null,
 		lockedPanels,
 	};
 }
