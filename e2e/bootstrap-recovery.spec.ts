@@ -1,11 +1,13 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import {
+	closePicker,
 	expectView,
 	expectVisibleSkippingRetryBackoff,
 	holdChatCompletions,
 	isDualContentPackRequest,
 	isSynthesisRequest,
 	logIn,
+	openPicker,
 	recordChatRequests,
 	routeChatCompletions,
 	SKIP_DIALUP_URL,
@@ -22,6 +24,22 @@ async function openGameSkippingRetryBackoff(page: Page): Promise<void> {
 	await page.clock.install();
 	await page.goto(SKIP_DIALUP_URL);
 	await logInWhenBeginIsReady(page);
+}
+
+async function reachRecoveryBanner(
+	page: Page,
+	shouldFailContentPacks: () => boolean = () => true,
+): Promise<Locator> {
+	await stubChatCompletions(page);
+	await routeChatCompletions(
+		page,
+		(body) => shouldFailContentPacks() && isDualContentPackRequest(body),
+		(route) => route.abort("failed"),
+	);
+	await openGameSkippingRetryBackoff(page);
+	const recovery = page.locator("#bootstrap-recovery");
+	await expectVisibleSkippingRetryBackoff(page, recovery);
+	return recovery;
 }
 
 test("regen button: disabled while regenerating, enabled again after a retryable failure, and regenerates without re-resolving personas", async ({
@@ -71,31 +89,60 @@ test("regen button: disabled while regenerating, enabled again after a retryable
 	expect(synthesisRequests).toHaveLength(1);
 });
 
-test("abandon returns to start with the broken reason, and its banner does not follow the player into the game", async ({
+test("abandon returns to start with the broken reason, and neither banner follows the player into the game", async ({
 	page,
 }) => {
 	let failContentPacks = true;
-	await stubChatCompletions(page);
-	await routeChatCompletions(
-		page,
-		(body) => failContentPacks && isDualContentPackRequest(body),
-		(route) => route.abort("failed"),
-	);
-
-	await openGameSkippingRetryBackoff(page);
-	await expectVisibleSkippingRetryBackoff(
-		page,
-		page.locator("#bootstrap-recovery"),
-	);
+	const recovery = await reachRecoveryBanner(page, () => failContentPacks);
 	await page.locator("#bootstrap-recovery-abandon").click();
 
 	const warning = page.locator("#persistence-warning");
 	await expectView(page, "start", { timeout: 5_000 });
 	await expect(page.locator("main")).toHaveAttribute("data-reason", "broken");
 	await expect(warning).toBeVisible();
+	await expect(recovery).toBeHidden();
 
 	failContentPacks = false;
 	await logInWhenBeginIsReady(page);
 	await expect(page.locator("#composer")).toBeVisible({ timeout: 30_000 });
 	await expect(warning).toBeHidden();
+	await expect(recovery).toBeHidden();
+});
+
+test("the session picker covers the recovery banner, and closing the picker brings it back", async ({
+	page,
+}) => {
+	const recovery = await reachRecoveryBanner(page);
+
+	await openPicker(page);
+	await expect(recovery).toBeHidden();
+
+	await closePicker(page);
+	await expect(recovery).toBeVisible();
+	await expect(page.locator("#panels")).toBeHidden();
+});
+
+test("a room that fails while the session picker is open shows its banner only once the picker closes", async ({
+	page,
+}) => {
+	await stubChatCompletions(page);
+	await routeChatCompletions(page, isDualContentPackRequest, (route) =>
+		route.abort("failed"),
+	);
+	const generation = await holdChatCompletions(page, isDualContentPackRequest);
+	await openGameSkippingRetryBackoff(page);
+	await generation.firstRequestArrived;
+	await openPicker(page);
+
+	generation.release();
+	await expectVisibleSkippingRetryBackoff(
+		page,
+		page.locator('#stage[data-load-state="unstable"]'),
+	);
+	const recovery = page.locator("#bootstrap-recovery");
+	await expect(recovery).toBeHidden();
+	await expect(page.locator("#sessions-screen")).toBeVisible();
+
+	await closePicker(page);
+	await expect(recovery).toBeVisible();
 });

@@ -679,6 +679,175 @@ describe("cost-guard integration — POST /v1/chat/completions", () => {
 			await resp.text();
 			await waitForCounter(kv(), perIpKey(ip, Date.now()), "1500");
 		});
+
+		it("streaming: charges usage.cost when the token counts are missing", async () => {
+			const ip = "11.0.0.4";
+			stubUpstream('data: {"usage":{"cost":0.0002}}\n\ndata: [DONE]\n\n');
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
+			await waitForCounters(ip, "200");
+		});
+
+		it("non-streaming: charges usage.cost when a token count is missing", async () => {
+			const ip = "11.0.0.5";
+			stubUpstream(
+				JSON.stringify({ usage: { prompt_tokens: 300, cost: 0.00015 } }),
+				200,
+				JSON_HEADERS,
+			);
+
+			await postChatFrom(ip, { messages: USER_HI });
+
+			await waitForCounters(ip, "150");
+		});
+
+		it("refunds in full when neither the cost nor both token counts are reported", async () => {
+			const ip = "11.0.0.6";
+			stubUpstream('data: {"usage":{"prompt_tokens":500}}\n\ndata: [DONE]\n\n');
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
+			await waitForCounters(ip, "0");
+		});
+
+		const TOKENS_WORTH_1500 = { prompt_tokens: 500, completion_tokens: 1000 };
+
+		it.each([
+			["cost, then tokens", [{ cost: 0.003 }, TOKENS_WORTH_1500], "3000"],
+			[
+				"tokens with a cost, then tokens",
+				[{ ...TOKENS_WORTH_1500, cost: 0.003 }, TOKENS_WORTH_1500],
+				"3000",
+			],
+			[
+				"tokens with a cost, then a negative cost",
+				[
+					{ ...TOKENS_WORTH_1500, cost: 0.003 },
+					{ ...TOKENS_WORTH_1500, cost: -1 },
+				],
+				"3000",
+			],
+			[
+				"tokens with a cost, then cost 0",
+				[{ ...TOKENS_WORTH_1500, cost: 0.003 }, { cost: 0 }],
+				"3000",
+			],
+			[
+				"a higher cost, then a lower one",
+				[{ cost: 0.003 }, { cost: 0.0002 }],
+				"3000",
+			],
+			[
+				"a lower cost, then a higher one",
+				[{ cost: 0.0002 }, { ...TOKENS_WORTH_1500, cost: 0.003 }],
+				"3000",
+			],
+			["cost 0, then a cost", [{ cost: 0 }, { cost: 0.003 }], "3000"],
+			["tokens, then a cost", [TOKENS_WORTH_1500, { cost: 0.0002 }], "200"],
+			["tokens, then cost 0", [TOKENS_WORTH_1500, { cost: 0 }], "1500"],
+			[
+				"free tokens, then tokens",
+				[{ ...TOKENS_WORTH_1500, cost: 0 }, TOKENS_WORTH_1500],
+				"1500",
+			],
+			["free tokens only", [{ ...TOKENS_WORTH_1500, cost: 0 }], "0"],
+		])("several usage chunks in one stream: %s", async (_label, usages, expected) => {
+			const ip = "11.0.0.7";
+			const chunks = usages.map(
+				(usage) => `data: ${JSON.stringify({ usage })}\n\n`,
+			);
+			stubUpstream(`${chunks.join("")}data: [DONE]\n\n`);
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
+			await waitForCounters(ip, expected);
+		});
+
+		it.each([
+			[
+				"tokens reported",
+				{ prompt_tokens: 100, completion_tokens: 200 },
+				"9300",
+			],
+			["tokens missing", {}, "9000"],
+			[
+				"token counts negative too",
+				{ prompt_tokens: -9000, completion_tokens: 0 },
+				"9000",
+			],
+		])("a negative cost never lowers earlier spend (%s)", async (_label, tokens, expected) => {
+			const ip = "11.0.0.9";
+			const now = Date.now();
+			for (const key of [perIpKey(ip, now), globalKey(now)]) {
+				await kv().put(key, "9000", { expirationTtl: 25 * 3600 });
+			}
+			stubUpstream(
+				JSON.stringify({ usage: { ...tokens, cost: -0.001 } }),
+				200,
+				JSON_HEADERS,
+			);
+
+			await postChatFrom(ip, { messages: USER_HI });
+
+			await waitForCounters(ip, expected);
+		});
+
+		it.each([
+			[
+				"prices by tokens",
+				['{"prompt_tokens":500,"completion_tokens":1000,"cost":1e999}'],
+				"1500",
+			],
+			[
+				"lets a later real cost count",
+				['{"cost":1e999}', '{"cost":0.003}'],
+				"3000",
+			],
+		])("an infinite cost counts as not reported: %s", async (_label, usages, expected) => {
+			const ip = "11.0.0.8";
+			const chunks = usages.map((usage) => `data: {"usage":${usage}}\n\n`);
+			stubUpstream(`${chunks.join("")}data: [DONE]\n\n`);
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
+			await waitForCounters(ip, expected);
+		});
+
+		it.each([
+			["settles on a cost it already sent", 0.0002, "200"],
+			[
+				"keeps the pre-charge when it only sent cost 0",
+				0,
+				String(VITEST_CONFIG_PRE_CHARGE_MICRO_USD),
+			],
+		])("a broken stream %s", async (_label, cost, expected) => {
+			const ip = "11.0.0.10";
+			const costChunk = new TextEncoder().encode(
+				`data: ${JSON.stringify({ usage: { cost } })}\n\n`,
+			);
+			let pulls = 0;
+			stubUpstream(
+				new ReadableStream<Uint8Array>({
+					pull(controller) {
+						pulls += 1;
+						if (pulls === 1) controller.enqueue(costChunk);
+						else controller.error(new Error("client went away"));
+					},
+				}),
+			);
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text().catch(() => undefined);
+			await waitForCounters(ip, expected);
+			await new Promise((r) => setTimeout(r, 50));
+			await waitForCounters(ip, expected);
+		});
 	});
 });
 

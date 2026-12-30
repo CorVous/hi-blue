@@ -340,6 +340,10 @@ affordance such as `?winImmediately=1` would change a later test's round.
   has specificity (0,1,1) and beats the single-class rule.
 - **Colour channels.** Colours that also appear with alpha are defined once as
   `--*-rgb` channels. The solid colour and every `rgba()` derive from them.
+- **Reduced motion.** Each `prefers-reduced-motion` override comes right after
+  the rule it switches off. They have the same specificity, so an override
+  placed before its animation loses to it. `reduced-motion.spec.ts` guards the
+  `#stage` and `.blinkonly` overrides, but not the `generating-room` one.
 - **Progressive loading.** `#stage[data-load-state]` has three states:
   - `loading-daemons`: empty frames, disabled composer, red status.
   - `generating-room`: names with braille spinners and a bottom-to-top

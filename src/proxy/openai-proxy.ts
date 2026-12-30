@@ -283,7 +283,9 @@ async function relayStreamedResponse(
 		const data = trimmed.slice(SSE_DATA_PREFIX.length).trim();
 		if (data === SSE_STREAM_END_MARKER) return;
 		const parsed = parseUsageJson(data);
-		if (parsed !== null) usage = parsed;
+		if (parsed === null) return;
+		const costSoFar = usage?.costUsd ?? 0;
+		if (costSoFar === 0 || (parsed.costUsd ?? 0) > costSoFar) usage = parsed;
 	};
 
 	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>({
@@ -321,11 +323,18 @@ async function relayStreamedResponse(
 	});
 }
 
-interface ParsedUsage {
-	promptTokens: number;
-	completionTokens: number;
-	cachedTokens?: number;
-	costUsd?: number;
+interface TokenCounts {
+	prompt: number;
+	completion: number;
+}
+
+type ParsedUsage = { cachedTokens?: number } & (
+	| { costUsd: number; tokens?: TokenCounts }
+	| { costUsd?: never; tokens: TokenCounts }
+);
+
+function isChargeableAmount(amount: unknown): amount is number {
+	return typeof amount === "number" && Number.isFinite(amount) && amount >= 0;
 }
 
 function parseUsageJson(text: string): ParsedUsage | null {
@@ -346,12 +355,10 @@ function parseUsageJson(text: string): ParsedUsage | null {
 	if (typeof parsed !== "object" || parsed === null) return null;
 	const promptTokens = parsed.usage?.prompt_tokens;
 	const completionTokens = parsed.usage?.completion_tokens;
-	if (
-		typeof promptTokens !== "number" ||
-		typeof completionTokens !== "number"
-	) {
-		return null;
-	}
+	const tokens =
+		isChargeableAmount(promptTokens) && isChargeableAmount(completionTokens)
+			? { prompt: promptTokens, completion: completionTokens }
+			: undefined;
 	const cachedFromOpenAi = parsed.usage?.prompt_tokens_details?.cached_tokens;
 	const cachedFromAnthropic = parsed.usage?.cache_read_input_tokens;
 	const cachedTokens =
@@ -360,14 +367,12 @@ function parseUsageJson(text: string): ParsedUsage | null {
 			: typeof cachedFromAnthropic === "number"
 				? cachedFromAnthropic
 				: undefined;
-	const costUsd =
-		typeof parsed.usage?.cost === "number" ? parsed.usage.cost : undefined;
-	return {
-		promptTokens,
-		completionTokens,
-		...(cachedTokens !== undefined ? { cachedTokens } : {}),
-		...(costUsd !== undefined ? { costUsd } : {}),
-	};
+	const cached = cachedTokens !== undefined ? { cachedTokens } : {};
+	const costUsd = parsed.usage?.cost;
+	if (!isChargeableAmount(costUsd))
+		return tokens ? { ...cached, tokens } : null;
+	if (tokens) return { ...cached, tokens, costUsd };
+	return costUsd > 0 ? { ...cached, costUsd } : null;
 }
 
 async function resolveCostMicroUsd(
@@ -379,19 +384,17 @@ async function resolveCostMicroUsd(
 	}
 	const pricing = await pricingPromise;
 	return computeCostMicroUsd(
-		usage.promptTokens,
-		usage.completionTokens,
+		usage.tokens.prompt,
+		usage.tokens.completion,
 		pricing,
 	);
 }
 
-function logPromptCacheHitRate(usage: ParsedUsage): void {
-	if (usage.cachedTokens === undefined) return;
+function logPromptCacheHitRate({ cachedTokens, tokens }: ParsedUsage): void {
+	if (cachedTokens === undefined || tokens === undefined) return;
 	const pct =
-		usage.promptTokens > 0
-			? Math.round((usage.cachedTokens / usage.promptTokens) * 100)
-			: 0;
+		tokens.prompt > 0 ? Math.round((cachedTokens / tokens.prompt) * 100) : 0;
 	console.log(
-		`[cache] prompt ${usage.cachedTokens}/${usage.promptTokens} cached (${pct}%)`,
+		`[cache] prompt ${cachedTokens}/${tokens.prompt} cached (${pct}%)`,
 	);
 }

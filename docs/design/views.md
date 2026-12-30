@@ -14,6 +14,12 @@ the global chrome (`#stage > header`, `#topinfo`, `#banner`).
   elements make up each route. Every renderer calls it on entry, so the rules
   below for the global chrome and `#endgame` hold for all three routes.
   `#cap-hit` is not part of it: only the sessions route hides it on entry.
+- It also hides `#bootstrap-recovery`, and the loading flow shows it again on
+  entry while that flow is still blocked on it (`showWhatBlocksFlow`). Before,
+  nothing hid it on a route change, so the banner stayed on top of the start
+  screen after "abandon", of the next loading screen, and of the picker.
+  If loading fails while the picker is open, the flow only records what blocks
+  it, and the banner or `#cap-hit` appears when the picker closes.
 - It shows and hides screens through `setHidden` (in `dom.ts`), which sets
   `hidden` on every element a list of selectors finds and skips the ones
   that are missing, so a test fixture without some screen still renders.

@@ -72,12 +72,6 @@ body::before {
 	}
 }
 
-@media (prefers-reduced-motion: reduce) {
-	#stage {
-		animation: none;
-	}
-}
-
 #stage {
 	min-height: 100dvh;
 	height: 100%;
@@ -86,6 +80,12 @@ body::before {
 	gap: 6px;
 	padding: 8px 12px 6px;
 	animation: crt-flicker 6s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	#stage {
+		animation: none;
+	}
 }
 
 #panels.row {
@@ -277,12 +277,6 @@ header {
 
 main {
 	display: contents;
-}
-
-@media (prefers-reduced-motion: reduce) {
-	.blinkonly {
-		animation: none;
-	}
 }
 
 .row {
@@ -676,6 +670,12 @@ main {
 
 .blinkonly {
 	animation: blink 1.05s steps(2, end) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.blinkonly {
+		animation: none;
+	}
 }
 
 #start-screen .dial-postlog {
