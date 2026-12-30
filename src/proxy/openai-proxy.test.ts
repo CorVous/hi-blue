@@ -712,6 +712,76 @@ describe("cost-guard integration — POST /v1/chat/completions", () => {
 			await resp.text();
 			await waitForCounters(ip, "0");
 		});
+
+		it("a later cost-only chunk does not replace a cost already reported", async () => {
+			const ip = "11.0.0.7";
+			stubUpstream(
+				'data: {"usage":{"prompt_tokens":500,"completion_tokens":1000,"cost":0.003}}\n\ndata: {"usage":{"cost":0}}\n\ndata: [DONE]\n\n',
+			);
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
+			await waitForCounters(ip, "3000");
+		});
+
+		it("a cost-only chunk wins over earlier token counts that had no cost", async () => {
+			const ip = "11.0.0.8";
+			stubUpstream(
+				'data: {"usage":{"prompt_tokens":500,"completion_tokens":1000}}\n\ndata: {"usage":{"cost":0.0002}}\n\ndata: [DONE]\n\n',
+			);
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
+			await waitForCounters(ip, "200");
+		});
+
+		it.each([
+			[
+				"tokens reported",
+				{ prompt_tokens: 100, completion_tokens: 200 },
+				"9300",
+			],
+			["tokens missing", {}, "9000"],
+		])("a negative cost never lowers earlier spend (%s)", async (_label, tokens, expected) => {
+			const ip = "11.0.0.9";
+			const now = Date.now();
+			for (const key of [perIpKey(ip, now), globalKey(now)]) {
+				await kv().put(key, "9000", { expirationTtl: 25 * 3600 });
+			}
+			stubUpstream(
+				JSON.stringify({ usage: { ...tokens, cost: -0.001 } }),
+				200,
+				JSON_HEADERS,
+			);
+
+			await postChatFrom(ip, { messages: USER_HI });
+
+			await waitForCounters(ip, expected);
+		});
+
+		it("a broken stream settles on a cost-only chunk it already sent", async () => {
+			const ip = "11.0.0.10";
+			const costChunk = new TextEncoder().encode(
+				'data: {"usage":{"cost":0.0002}}\n\n',
+			);
+			let pulls = 0;
+			stubUpstream(
+				new ReadableStream<Uint8Array>({
+					pull(controller) {
+						pulls += 1;
+						if (pulls === 1) controller.enqueue(costChunk);
+						else controller.error(new Error("client went away"));
+					},
+				}),
+			);
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text().catch(() => undefined);
+			await waitForCounters(ip, "200");
+		});
 	});
 });
 

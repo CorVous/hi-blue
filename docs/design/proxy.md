@@ -146,7 +146,11 @@ does not; see "Streaming settlement" below.
   the proxy re-derive cost from token counts and `/models` pricing.
   A usage block that has a cost but lacks a token count is still charged. It
   used to count as no usage and refund the whole pre-charge, so that spend
-  never reached the daily caps.
+  never reached the daily caps. A stream settles on its last usage chunk, but
+  a cost-only chunk never replaces a cost already reported, so a trailing
+  `{"cost":0}` cannot erase a real charge. A negative or infinite cost counts
+  as not reported. Charging a negative one would lower what the caller had
+  already spent.
 - **Cached-token counts are diagnostics only.** They are read from either
   the OpenAI shape (`prompt_tokens_details.cached_tokens`) or the Anthropic
   shape (`cache_read_input_tokens`) and logged as `[cache] ...`. They are
