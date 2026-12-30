@@ -4,13 +4,10 @@ import { networkInterfaces } from "node:os";
 const PORT = 8787;
 
 function detectLanIp() {
-	const candidates = [];
-	for (const addrs of Object.values(networkInterfaces())) {
-		for (const addr of addrs ?? []) {
-			if (addr.family !== "IPv4" || addr.internal) continue;
-			candidates.push(addr.address);
-		}
-	}
+	const candidates = Object.values(networkInterfaces())
+		.flat()
+		.filter((address) => address.family === "IPv4" && !address.internal)
+		.map(({ address }) => address);
 	const preferred = candidates.find((ip) =>
 		/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip),
 	);

@@ -16,7 +16,6 @@ concurrency:
 
 jobs:
   deploy:
-    # Run for manual dispatch, OR when the CI workflow concluded successfully.
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
@@ -37,8 +36,6 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          # `wrangler deploy` runs the `build` block in wrangler.jsonc
-          # (`pnpm build`), so no separate build step is required here.
           command: deploy
           secrets: |
             OPENROUTER_API_KEY

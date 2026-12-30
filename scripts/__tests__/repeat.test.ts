@@ -1,10 +1,8 @@
 import { spawnSync } from "node:child_process";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const script = path.resolve(__dirname, "../repeat.mjs");
+const script = path.resolve(import.meta.dirname, "../repeat.mjs");
 
 function runRepeat(args: string[]) {
 	return spawnSync("node", [script, ...args], {

@@ -1,7 +1,12 @@
 # Tooling design notes
 
-Why the scripts under `scripts/` behave the way they do. Read this next to the
-code; anything the names already say is not repeated here.
+Why the scripts under `scripts/` and the Worker deploy workflow behave the way
+they do. Read this next to the code; anything the names already say is not
+repeated here.
+
+`paths.mjs` is the one place that works out the repo root and the SPA output
+directory, so `build-spa.mjs` and `generate-version-list.mjs` always write to
+the same `dist/`.
 
 ## `check-schema-map.mjs`: the save-format bump gate
 
@@ -33,7 +38,7 @@ Some consequences:
 
 - A change that leaves a constant's number alone (a re-export, a reformat, a
   doc edit next to it) supersedes nothing and passes.
-- A map entry must name an archived build. `namesArchivedBuild` rejects empty,
+- A map entry must name an archived build. `NAMES_NO_BUILD` rejects empty,
   `null`, `undefined` and `""` values, and the failure message tells a blank
   entry apart from a missing one.
 - A migration only counts if it starts from the superseded version: a
@@ -191,7 +196,10 @@ the one another device on the LAN can reach.
 `.claude/skills/playtest/`. `start.sh` builds the SPA, runs `wrangler dev
 --local` with the real `OPENROUTER_API_KEY` and a CORS override for its origin,
 then starts `daemon.mjs` and prints `READY` (or `FAILED: <reason>`) once the
-daemon logs that the game route is stable.
+daemon logs that the game route is stable. `start.sh` finds that out by
+searching the daemon log for the exact text `game route loaded — daemon ready`,
+so the two files have to change together. The FIFO defaults are likewise
+written in both `daemon.mjs` and `cmd.sh`.
 
 The playtest serves on `http://127.0.0.1:$PORT` rather than `localhost`, and
 builds with that as `WORKER_BASE_URL`, so the SPA is a non-dev build (see
@@ -201,7 +209,7 @@ line or `?winImmediately` / `?think=0` affordances. `start.sh` passes the
 origin to the daemon as `PLAYTEST_ORIGIN`. It also sets `WORKER_BASE_URL` on
 `wrangler dev` itself: `wrangler.jsonc` declares `pnpm build` as a custom
 build, which `wrangler dev` runs on startup (and again on changes under
-`src/spa`), so without the variable that rebuild overwrites `dist/` with a dev
+`src`), so without the variable that rebuild overwrites `dist/` with a dev
 build before the daemon ever loads the page. A build left in `dist/` by a
 playtest is therefore a non-dev build until the next plain `pnpm build`.
 
@@ -221,6 +229,9 @@ enabled and `#stage` with no `data-load-state`. Persona synthesis and the
 batched content-pack call can take several minutes, and a `send` before then
 would land on a loading screen. It exits early if `#bootstrap-recovery` or
 `#cap-hit` shows up, because `cmd.sh` cannot reach those buttons.
+
+`SPIKE_SEED` and `SPIKE_ENGAGEMENT_CLAUSES` add `?seed=` and
+`?engagementClauses=` to the start URL (see views.md for what they do).
 
 The game exists only in the page's localStorage, so a closed browser is a lost
 game. `save` copies every `hi-blue` localStorage key to a JSON file
@@ -244,3 +255,12 @@ session doesn't refill the agent's context with the same early lines. `send`
 waits on `#stage[data-round-in-flight]` to clear instead of a fixed sleep. If
 the attribute never appears within 5 s, the round never started, and waiting
 longer would not help.
+
+## `.github/workflows/deploy-worker.yml`
+
+The deploy job runs on a manual dispatch, or after the CI workflow finishes on
+`main`. `workflow_run` fires on `completed`, which includes failed and cancelled
+runs, so the job's `if` also requires that CI concluded with `success`.
+
+There is no separate build step because `wrangler deploy` runs the `build`
+block in `wrangler.jsonc` (`pnpm build`) itself.
