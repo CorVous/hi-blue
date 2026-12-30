@@ -333,8 +333,8 @@ type ParsedUsage = { cachedTokens?: number } & (
 	| { costUsd?: never; tokens: TokenCounts }
 );
 
-function isChargeableCost(cost: unknown): cost is number {
-	return typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
+function isChargeableAmount(amount: unknown): amount is number {
+	return typeof amount === "number" && Number.isFinite(amount) && amount >= 0;
 }
 
 function parseUsageJson(text: string): ParsedUsage | null {
@@ -356,7 +356,7 @@ function parseUsageJson(text: string): ParsedUsage | null {
 	const promptTokens = parsed.usage?.prompt_tokens;
 	const completionTokens = parsed.usage?.completion_tokens;
 	const tokens =
-		typeof promptTokens === "number" && typeof completionTokens === "number"
+		isChargeableAmount(promptTokens) && isChargeableAmount(completionTokens)
 			? { prompt: promptTokens, completion: completionTokens }
 			: undefined;
 	const cachedFromOpenAi = parsed.usage?.prompt_tokens_details?.cached_tokens;
@@ -369,7 +369,8 @@ function parseUsageJson(text: string): ParsedUsage | null {
 				: undefined;
 	const cached = cachedTokens !== undefined ? { cachedTokens } : {};
 	const costUsd = parsed.usage?.cost;
-	if (!isChargeableCost(costUsd)) return tokens ? { ...cached, tokens } : null;
+	if (!isChargeableAmount(costUsd))
+		return tokens ? { ...cached, tokens } : null;
 	if (tokens) return { ...cached, tokens, costUsd };
 	return costUsd > 0 ? { ...cached, costUsd } : null;
 }

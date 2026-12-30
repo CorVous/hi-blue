@@ -774,6 +774,11 @@ describe("cost-guard integration — POST /v1/chat/completions", () => {
 				"9300",
 			],
 			["tokens missing", {}, "9000"],
+			[
+				"token counts negative too",
+				{ prompt_tokens: -9000, completion_tokens: 0 },
+				"9000",
+			],
 		])("a negative cost never lowers earlier spend (%s)", async (_label, tokens, expected) => {
 			const ip = "11.0.0.9";
 			const now = Date.now();
@@ -788,6 +793,28 @@ describe("cost-guard integration — POST /v1/chat/completions", () => {
 
 			await postChatFrom(ip, { messages: USER_HI });
 
+			await waitForCounters(ip, expected);
+		});
+
+		it.each([
+			[
+				"prices by tokens",
+				['{"prompt_tokens":500,"completion_tokens":1000,"cost":1e999}'],
+				"1500",
+			],
+			[
+				"lets a later real cost count",
+				['{"cost":1e999}', '{"cost":0.003}'],
+				"3000",
+			],
+		])("an infinite cost counts as not reported: %s", async (_label, usages, expected) => {
+			const ip = "11.0.0.8";
+			const chunks = usages.map((usage) => `data: {"usage":${usage}}\n\n`);
+			stubUpstream(`${chunks.join("")}data: [DONE]\n\n`);
+
+			const resp = await postChatFrom(ip, { messages: USER_HI, stream: true });
+
+			await resp.text();
 			await waitForCounters(ip, expected);
 		});
 
