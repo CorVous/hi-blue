@@ -1,10 +1,26 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 
 export type AiHandles = {
 	ids: [string, string, string];
 	names: [string, string, string];
-	mention: (panelIndex: number) => string;
 };
+
+export function panelOf(page: Page, aiId: string): Locator {
+	return page.locator(`.ai-panel[data-ai="${aiId}"]`);
+}
+
+export function transcriptOf(page: Page, aiId: string): Locator {
+	return page.locator(`[data-transcript="${aiId}"]`);
+}
+
+export function readTranscripts(
+	page: Page,
+	aiIds: readonly string[],
+): Promise<string[]> {
+	return Promise.all(
+		aiIds.map(async (id) => (await transcriptOf(page, id).textContent()) ?? ""),
+	);
+}
 
 export function renderedPlayerLine(messageAfterMention: string): string {
 	return `> ${messageAfterMention}`;
@@ -41,12 +57,8 @@ export async function getAiHandles(page: Page): Promise<AiHandles> {
 		throw new Error(`Expected 3 ai-panel elements, got ${result.length}`);
 	}
 
-	const ids = result.map((r) => r.id) as [string, string, string];
-	const names = result.map((r) => r.name) as [string, string, string];
-
 	return {
-		ids,
-		names,
-		mention: (panelIndex: number) => `*${names[panelIndex] ?? ids[panelIndex]}`,
+		ids: result.map((r) => r.id) as AiHandles["ids"],
+		names: result.map((r) => r.name) as AiHandles["names"],
 	};
 }

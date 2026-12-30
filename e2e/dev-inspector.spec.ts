@@ -1,15 +1,15 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
-	collectPageErrors,
-	expectNoPageErrors,
 	type GridPosition,
 	goToGame,
-	inRoom,
-	readActiveSessionEngine,
-	stubChatCompletions,
-	type VistaCell,
+	lockChatWith,
+	PHONE_VIEWPORT,
+	panelOf,
+	positionsEqual,
+	reloadWithEditedEngine,
+	SUBPIXEL_TOLERANCE_PX,
+	testExpectingNoPageErrors as test,
 	vistaCells,
-	writeActiveSessionEngine,
 } from "./helpers";
 
 const ROOM_ROWS = 5;
@@ -19,8 +19,6 @@ const ALL_CELLS: string[] = Array.from(
 	{ length: ROOM_ROWS * ROOM_COLS },
 	(_, i) => `${Math.floor(i / ROOM_COLS)},${i % ROOM_COLS}`,
 );
-
-const SUBPIXEL_TOLERANCE_PX = 1;
 
 const ROOM_CENTRE: GridPosition = { row: 2, col: 2 };
 
@@ -35,20 +33,11 @@ const DIRECTION_OR_MOVEMENT_WORDS =
 
 const DIRECTION_ATTRIBUTE_NAMES = /direction|facing|last-move|compass/;
 
-async function liftMobileBannerRowHide(page: Page): Promise<void> {
-	await page.evaluate(() => {
-		const row = document.querySelector<HTMLElement>("#banner-row");
-		if (row) row.style.display = "block";
-	});
-}
-
-function expectedHighlight(position: GridPosition): Set<string> {
-	const inBounds = vistaCells(position).filter(
-		(cell: VistaCell) => !cell.isWall && inRoom(cell.position),
-	);
-	return new Set(
-		inBounds.map((cell) => `${cell.position.row},${cell.position.col}`),
-	);
+function expectedHighlight(position: GridPosition): string[] {
+	return vistaCells(position)
+		.filter((cell) => !cell.isWall)
+		.map((cell) => `${cell.position.row},${cell.position.col}`)
+		.sort();
 }
 
 function parseCell(dataCell: string): GridPosition {
@@ -61,7 +50,7 @@ function parseCell(dataCell: string): GridPosition {
 	return { row, col };
 }
 
-async function readBoard(page: Parameters<typeof goToGame>[0]) {
+async function readBoard(page: Page) {
 	return page.evaluate(() => {
 		const container = document.querySelector<HTMLElement>("#dev-world-map");
 		const grid = container?.querySelector<HTMLElement>(".dev-map-grid");
@@ -89,74 +78,52 @@ async function readBoard(page: Parameters<typeof goToGame>[0]) {
 	});
 }
 
+async function readTintedCells(page: Page) {
+	const { cells } = await readBoard(page);
+	return cells.filter((cell) => cell.vistaFocus !== null);
+}
+
 async function readDaemonCells(
-	page: Parameters<typeof goToGame>[0],
-): Promise<Map<string, { position: GridPosition; dataCell: string }>> {
-	const cells = await page.evaluate(() =>
-		Array.from(
-			document.querySelectorAll<HTMLElement>(
-				"#dev-world-map .dev-map-cell[data-ai]",
-			),
-		).map((cell) => ({
-			aiId: cell.getAttribute("data-ai") ?? "",
-			dataCell: cell.getAttribute("data-cell") ?? "",
-		})),
-	);
-	return new Map(
-		cells.map((cell) => [
-			cell.aiId,
-			{ position: parseCell(cell.dataCell), dataCell: cell.dataCell },
-		]),
+	page: Page,
+): Promise<Array<{ aiId: string; dataCell: string; position: GridPosition }>> {
+	const { cells } = await readBoard(page);
+	return cells.flatMap(({ dataAi, dataCell }) =>
+		dataAi === null
+			? []
+			: [{ aiId: dataAi, dataCell, position: parseCell(dataCell) }],
 	);
 }
 
-async function highlightedCells(
-	page: Parameters<typeof goToGame>[0],
-	aiId: string,
-): Promise<string[]> {
-	return page.evaluate((id) => {
-		return Array.from(
-			document.querySelectorAll<HTMLElement>(
-				"#dev-world-map .dev-map-cell[data-vista-focus]",
-			),
-		)
-			.filter((cell) => cell.getAttribute("data-vista-focus") === id)
-			.map((cell) => cell.getAttribute("data-cell") ?? "");
-	}, aiId);
+async function highlightedCells(page: Page, aiId: string): Promise<string[]> {
+	return (await readTintedCells(page))
+		.filter((cell) => cell.vistaFocus === aiId)
+		.map((cell) => cell.dataCell)
+		.sort();
 }
 
-async function activeFocusPanels(
-	page: Parameters<typeof goToGame>[0],
-): Promise<string[]> {
+async function activeFocusPanels(page: Page): Promise<string[]> {
 	return page.evaluate(() =>
 		Array.from(
-			document.querySelectorAll<HTMLElement>('[data-field="focus-vista"]'),
-		)
-			.filter((btn) => btn.getAttribute("data-focus-active") === "true")
-			.map(
-				(btn) =>
-					btn.closest<HTMLElement>(".ai-panel")?.getAttribute("data-ai") ??
-					"(unknown)",
+			document.querySelectorAll<HTMLElement>(
+				'[data-field="focus-vista"][data-focus-active="true"]',
 			),
+		).map(
+			(btn) =>
+				btn.closest<HTMLElement>(".ai-panel")?.getAttribute("data-ai") ??
+				"(unknown)",
+		),
 	);
 }
 
-async function clickFocus(
-	page: Parameters<typeof goToGame>[0],
-	aiId: string,
-): Promise<void> {
-	await page
-		.locator(`.ai-panel[data-ai="${aiId}"] [data-field="focus-vista"]`)
-		.click();
+function focusButton(page: Page, aiId: string) {
+	return panelOf(page, aiId).locator('[data-field="focus-vista"]');
 }
 
 test.describe("dev inspector world map", () => {
 	test("board renders the room-only 5×5 grid with no wall cells", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
-
-		await goToGame(page, { sse: ["hi"] });
+		await goToGame(page);
 
 		await expect(page.locator("#dev-world-map")).toBeVisible();
 
@@ -168,26 +135,19 @@ test.describe("dev inspector world map", () => {
 		expect(board.cells).toHaveLength(ROOM_ROWS * ROOM_COLS);
 		const coordinates = board.cells.map((cell) => cell.dataCell);
 		expect(new Set(coordinates).size).toBe(ROOM_ROWS * ROOM_COLS);
-		expect([...coordinates].sort()).toEqual([...ALL_CELLS].sort());
+		expect(coordinates.sort()).toEqual([...ALL_CELLS].sort());
 
-		const inspectorText = await page
-			.locator("#dev-world-map")
-			.evaluate((el) => el.textContent ?? "");
-		expect(inspectorText).not.toMatch(/wall/i);
-		expect(inspectorText).not.toContain("out of bounds");
+		expect(board.text).not.toMatch(/wall/i);
+		expect(board.text).not.toContain("out of bounds");
 		for (const cell of board.cells) {
 			expect(cell.dataKind).not.toBe("wall");
 		}
-
-		await expectNoPageErrors(page, pageErrors);
 	});
 
 	test("board lays out as five rows of five, not a wrapped narrow grid", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
-
-		await goToGame(page, { sse: ["hi"] });
+		await goToGame(page);
 		await expect(page.locator("#dev-world-map")).toBeVisible();
 
 		const layout = await page.evaluate(() => {
@@ -221,16 +181,12 @@ test.describe("dev inspector world map", () => {
 		expect(layout.distinctLefts).toBe(ROOM_COLS);
 		expect(layout.rowLabelCounts).toEqual([1, 1, 1, 1, 1]);
 		expect(layout.columnLabelCounts).toEqual([1, 1, 1, 1, 1]);
-
-		await expectNoPageErrors(page, pageErrors);
 	});
 
 	test("daemon markers carry identity only — no direction or movement marker", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
-
-		await goToGame(page, { sse: ["hi"] });
+		await goToGame(page);
 
 		const board = await readBoard(page);
 		const daemonCells = board.cells.filter((cell) => cell.dataAi !== null);
@@ -259,161 +215,97 @@ test.describe("dev inspector world map", () => {
 			}
 		}
 		expect(colors.size).toBe(3);
-
-		await expectNoPageErrors(page, pageErrors);
 	});
 
 	test("focus highlights the in-bounds Vista, leaving the marker intact", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
+		await goToGame(page);
 
-		await goToGame(page, { sse: ["hi"] });
+		const [daemon] = await readDaemonCells(page);
+		if (daemon === undefined) throw new Error("e2e: no Daemon cell rendered");
+		const { aiId, position, dataCell } = daemon;
 
-		const daemons = await readDaemonCells(page);
-		const aiId = [...daemons.keys()][0];
-		if (aiId === undefined) throw new Error("e2e: no Daemon cell rendered");
-		const { position, dataCell } = daemons.get(aiId) as {
-			position: GridPosition;
-			dataCell: string;
-		};
-		const expected = expectedHighlight(position);
-
-		await clickFocus(page, aiId);
+		await focusButton(page, aiId).click();
 		await expect(page.locator('[data-field="focus-vista"]')).toHaveCount(3);
-		await expect(
-			page.locator(`.ai-panel[data-ai="${aiId}"] [data-field="focus-vista"]`),
-		).toHaveAttribute("data-focus-active", "true");
+		await expect(focusButton(page, aiId)).toHaveAttribute(
+			"data-focus-active",
+			"true",
+		);
 
 		const highlighted = await highlightedCells(page, aiId);
-		expect([...highlighted].sort()).toEqual([...expected].sort());
+		const expected = expectedHighlight(position);
+		expect(highlighted).toEqual(expected);
 		expect(highlighted).toContain(dataCell);
 
-		const tinted = await page.evaluate(
-			(tintAlpha) =>
-				Array.from(
-					document.querySelectorAll<HTMLElement>(
-						"#dev-world-map .dev-map-cell[data-vista-focus]",
-					),
-				).map((cell) => ({
-					owner: cell.getAttribute("data-vista-focus"),
-					background: cell.style.backgroundColor,
-					hasFocusTintAlpha: cell.style.backgroundColor.includes(tintAlpha),
-				})),
-			FOCUS_TINT_ALPHA,
-		);
-		expect(tinted).toHaveLength(expected.size);
+		const { cells } = await readBoard(page);
+		const tinted = cells.filter((cell) => cell.vistaFocus !== null);
+		expect(tinted).toHaveLength(expected.length);
 		for (const cell of tinted) {
-			expect(cell.owner).toBe(aiId);
-			expect(cell.background).not.toBe("");
-			expect(cell.hasFocusTintAlpha).toBe(true);
+			expect(cell.vistaFocus).toBe(aiId);
+			expect(cell.backgroundColor).not.toBe("");
+			expect(cell.backgroundColor).toContain(FOCUS_TINT_ALPHA);
 		}
 
-		const owner = await page.evaluate((id) => {
-			const cell = document.querySelector<HTMLElement>(
-				`#dev-world-map .dev-map-cell[data-ai="${id}"]`,
-			);
-			return {
-				glyph: cell?.querySelector(".dev-map-glyph")?.textContent ?? "",
-				tooltip: cell?.querySelector(".dev-map-tooltip")?.textContent ?? "",
-				color: cell?.style.color ?? "",
-				dataAi: cell?.getAttribute("data-ai") ?? "",
-			};
-		}, aiId);
-		expect(owner.dataAi).toBe(aiId);
-		expect(owner.glyph).toBe("@ ");
-		expect(owner.tooltip).toMatch(/^\*[A-Za-z0-9]+ — holds: .+$/);
-		expect(owner.color).toMatch(/^rgb/);
-
-		await expectNoPageErrors(page, pageErrors);
+		const marker = cells.find((cell) => cell.dataAi === aiId);
+		expect(marker?.dataAi).toBe(aiId);
+		expect(marker?.glyph).toBe("@ ");
+		expect(marker?.tooltip).toMatch(/^\*[A-Za-z0-9]+ — holds: .+$/);
+		expect(marker?.color).toMatch(/^rgb/);
 	});
 
 	test("switching focus moves the tint; repeat-click and Escape both clear it", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
+		await goToGame(page);
 
-		await goToGame(page, { sse: ["hi"] });
-
-		const daemons = await readDaemonCells(page);
-		const ids = [...daemons.keys()];
-		const first = ids[0];
-		const second = ids[1];
+		const [first, second] = await readDaemonCells(page);
 		if (first === undefined || second === undefined) {
 			throw new Error("e2e: need two Daemon cells to switch focus");
 		}
 
-		await clickFocus(page, first);
-		expect(await activeFocusPanels(page)).toEqual([first]);
-		const firstHighlight = await highlightedCells(page, first);
-		expect(firstHighlight.length).toBeGreaterThan(0);
-
-		await clickFocus(page, second);
-		expect(await activeFocusPanels(page)).toEqual([second]);
-		expect(await highlightedCells(page, first)).toEqual([]);
-		const secondHighlight = await highlightedCells(page, second);
-		expect([...secondHighlight].sort()).toEqual(
-			[
-				...expectedHighlight(
-					(daemons.get(second) as { position: GridPosition }).position,
-				),
-			].sort(),
+		await focusButton(page, first.aiId).click();
+		expect(await activeFocusPanels(page)).toEqual([first.aiId]);
+		expect((await highlightedCells(page, first.aiId)).length).toBeGreaterThan(
+			0,
 		);
-		const staleOwners = await page.evaluate(
-			(id) =>
-				Array.from(
-					document.querySelectorAll<HTMLElement>(
-						"#dev-world-map .dev-map-cell[data-vista-focus]",
-					),
-				).filter((cell) => cell.getAttribute("data-vista-focus") === id).length,
-			first,
-		);
-		expect(staleOwners).toBe(0);
 
-		await clickFocus(page, second);
+		await focusButton(page, second.aiId).click();
+		expect(await activeFocusPanels(page)).toEqual([second.aiId]);
+		expect(await highlightedCells(page, first.aiId)).toEqual([]);
+		expect(await highlightedCells(page, second.aiId)).toEqual(
+			expectedHighlight(second.position),
+		);
+		expect(await highlightedCells(page, first.aiId)).toHaveLength(0);
+
+		await focusButton(page, second.aiId).click();
 		expect(await activeFocusPanels(page)).toEqual([]);
-		expect(await highlightedCells(page, second)).toEqual([]);
-		const anyTint = await page.evaluate(
-			() =>
-				Array.from(
-					document.querySelectorAll<HTMLElement>(
-						"#dev-world-map .dev-map-cell[data-vista-focus]",
-					),
-				).length,
-		);
-		expect(anyTint).toBe(0);
+		expect(await highlightedCells(page, second.aiId)).toEqual([]);
+		expect(await readTintedCells(page)).toEqual([]);
 
-		await clickFocus(page, first);
-		expect(await activeFocusPanels(page)).toEqual([first]);
+		await focusButton(page, first.aiId).click();
+		expect(await activeFocusPanels(page)).toEqual([first.aiId]);
 		await page.locator("#composer").click();
 		await page.keyboard.press("Escape");
 		await expect
-			.poll(async () => (await activeFocusPanels(page)).length, {
-				timeout: 5_000,
-			})
-			.toBe(0);
-		expect(await highlightedCells(page, first)).toEqual([]);
-
-		await expectNoPageErrors(page, pageErrors);
+			.poll(() => activeFocusPanels(page), { timeout: 5_000 })
+			.toEqual([]);
+		expect(await highlightedCells(page, first.aiId)).toEqual([]);
 	});
 
 	test("boundary Daemons highlight fewer cells than a centred one, all in room", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
-
-		await goToGame(page, { sse: ["hi"] });
+		await goToGame(page);
 
 		const daemons = await readDaemonCells(page);
-		const entries = [...daemons.entries()];
-		expect(entries.length).toBeGreaterThan(0);
+		expect(daemons.length).toBeGreaterThan(0);
 
 		const counts = new Map<string, number>();
-		for (const [aiId, { position }] of entries) {
-			await clickFocus(page, aiId);
+		for (const { aiId, position } of daemons) {
+			await focusButton(page, aiId).click();
 			const highlighted = await highlightedCells(page, aiId);
-			const expected = expectedHighlight(position);
-			expect([...highlighted].sort()).toEqual([...expected].sort());
+			expect(highlighted).toEqual(expectedHighlight(position));
 			counts.set(aiId, highlighted.length);
 
 			for (const dataCell of highlighted) {
@@ -423,151 +315,116 @@ test.describe("dev inspector world map", () => {
 				expect(col).toBeGreaterThanOrEqual(0);
 				expect(col).toBeLessThanOrEqual(ROOM_COLS - 1);
 			}
-			await clickFocus(page, aiId);
+			await focusButton(page, aiId).click();
 		}
 
-		const centreCount = expectedHighlight(ROOM_CENTRE).size;
+		const centreCount = expectedHighlight(ROOM_CENTRE).length;
 		expect(centreCount).toBe(FULL_VISTA_CELL_COUNT);
 
-		const edgeRows = new Set([0, ROOM_ROWS - 1]);
-		const edgeCols = new Set([0, ROOM_COLS - 1]);
-		const isEdge = (position: GridPosition): boolean =>
-			edgeRows.has(position.row) || edgeCols.has(position.col);
-
-		for (const [aiId, { position }] of entries) {
+		const isEdge = ({ row, col }: GridPosition): boolean =>
+			row === 0 || row === ROOM_ROWS - 1 || col === 0 || col === ROOM_COLS - 1;
+		for (const { aiId, position } of daemons) {
 			if (!isEdge(position)) continue;
 			const count = counts.get(aiId) ?? 0;
-			expect(expectedHighlight(position).size).toBeLessThan(centreCount);
+			expect(expectedHighlight(position).length).toBeLessThan(centreCount);
 			expect(count).toBeLessThan(centreCount);
 			expect(count).toBeGreaterThan(0);
 		}
 
-		for (let row = 0; row < ROOM_ROWS; row++) {
-			for (let col = 0; col < ROOM_COLS; col++) {
-				const size = expectedHighlight({ row, col }).size;
-				expect(size).toBeGreaterThan(0);
-				expect(size).toBeLessThanOrEqual(centreCount);
-				if (row === ROOM_CENTRE.row && col === ROOM_CENTRE.col) {
-					expect(size).toBe(centreCount);
-				} else {
-					expect(size).toBeLessThan(centreCount);
-				}
-			}
-		}
-
-		for (const [aiId, { position }] of entries) {
-			const size = expectedHighlight(position).size;
-			expect(counts.get(aiId)).toBe(size);
-			if (
-				position.row === ROOM_CENTRE.row &&
-				position.col === ROOM_CENTRE.col
-			) {
+		const expectFullVistaOnlyAtCentre = (position: GridPosition): void => {
+			const size = expectedHighlight(position).length;
+			if (positionsEqual(position, ROOM_CENTRE)) {
 				expect(size).toBe(centreCount);
 			} else {
 				expect(size).toBeLessThan(centreCount);
 			}
+		};
+
+		for (const position of ALL_CELLS.map(parseCell)) {
+			const size = expectedHighlight(position).length;
+			expect(size).toBeGreaterThan(0);
+			expect(size).toBeLessThanOrEqual(centreCount);
+			expectFullVistaOnlyAtCentre(position);
 		}
 
-		await expectNoPageErrors(page, pageErrors);
+		for (const { aiId, position } of daemons) {
+			expect(counts.get(aiId)).toBe(expectedHighlight(position).length);
+			expectFullVistaOnlyAtCentre(position);
+		}
 	});
 });
 
+async function readGridFit(page: Page) {
+	return page.evaluate(() => {
+		const container = document.querySelector<HTMLElement>("#dev-world-map");
+		const grid = container?.querySelector<HTMLElement>(".dev-map-grid");
+		if (!container || !grid) throw new Error("dev world map not rendered");
+		const gridRect = grid.getBoundingClientRect();
+		const containerRect = container.getBoundingClientRect();
+		return {
+			cellCount: container.querySelectorAll(".dev-map-cell").length,
+			gridWidth: gridRect.width,
+			gridLeft: gridRect.left,
+			gridRight: gridRect.right,
+			containerLeft: containerRect.left,
+			containerRight: containerRect.right,
+			containerScrollWidth: container.scrollWidth,
+			containerClientWidth: container.clientWidth,
+			bodyClientWidth: document.body.clientWidth,
+			viewportWidth: window.innerWidth,
+		};
+	});
+}
+
+function expectWholeGridInsideContainer(
+	fit: Awaited<ReturnType<typeof readGridFit>>,
+): void {
+	expect(fit.cellCount).toBe(ROOM_ROWS * ROOM_COLS);
+	expect(fit.gridRight).toBeLessThanOrEqual(
+		fit.containerRight + SUBPIXEL_TOLERANCE_PX,
+	);
+	expect(fit.gridLeft).toBeGreaterThanOrEqual(
+		fit.containerLeft - SUBPIXEL_TOLERANCE_PX,
+	);
+	expect(fit.containerScrollWidth).toBeLessThanOrEqual(
+		fit.containerClientWidth + SUBPIXEL_TOLERANCE_PX,
+	);
+}
+
 test.describe("dev inspector at 375×667", () => {
-	test.use({ viewport: { width: 375, height: 667 } });
+	test.use({ viewport: PHONE_VIEWPORT });
 
 	test("narrow viewport keeps the board rendered without horizontal overflow", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
-
-		await goToGame(page, { sse: ["hi"] });
+		await goToGame(page);
 
 		await expect(page.locator("#dev-world-map")).toBeAttached();
 		await expect(page.locator("#banner-row")).toBeHidden();
 		await expect(page.locator("#dev-world-map")).toHaveClass(/dev-map/);
 
-		const probe = await page.evaluate(() => {
-			const container = document.querySelector<HTMLElement>("#dev-world-map");
-			const grid = container?.querySelector<HTMLElement>(".dev-map-grid");
-			const gridRect = grid?.getBoundingClientRect();
-			const containerRect = container?.getBoundingClientRect();
-			return {
-				cellCount: container?.querySelectorAll(".dev-map-cell").length ?? 0,
-				gridRectWidth: gridRect?.width ?? -1,
-				gridLeft: gridRect?.left ?? -1,
-				gridRight: gridRect?.right ?? -1,
-				containerLeft: containerRect?.left ?? -1,
-				containerRight: containerRect?.right ?? -1,
-				containerScrollWidth: container?.scrollWidth ?? 0,
-				containerClientWidth: container?.clientWidth ?? 0,
-				bodyScrollWidth: document.body.scrollWidth,
-				bodyClientWidth: document.body.clientWidth,
-				viewportWidth: window.innerWidth,
-			};
-		});
-
-		expect(probe.cellCount).toBe(ROOM_ROWS * ROOM_COLS);
-		expect(probe.viewportWidth).toBe(375);
-
-		expect(probe.gridRectWidth).toBeLessThanOrEqual(
-			probe.bodyClientWidth + SUBPIXEL_TOLERANCE_PX,
+		const fit = await readGridFit(page);
+		expect(fit.viewportWidth).toBe(375);
+		expect(fit.gridWidth).toBeLessThanOrEqual(
+			fit.bodyClientWidth + SUBPIXEL_TOLERANCE_PX,
 		);
-		expect(probe.gridRight).toBeLessThanOrEqual(
-			probe.containerRight + SUBPIXEL_TOLERANCE_PX,
-		);
-		expect(probe.gridLeft).toBeGreaterThanOrEqual(
-			probe.containerLeft - SUBPIXEL_TOLERANCE_PX,
-		);
-
-		expect(probe.containerScrollWidth).toBeLessThanOrEqual(
-			probe.containerClientWidth + SUBPIXEL_TOLERANCE_PX,
-		);
-
-		await expectNoPageErrors(page, pageErrors);
+		expectWholeGridInsideContainer(fit);
 	});
 
 	test("board renders and the grid does not overflow when the media query is lifted", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
-
-		await goToGame(page, { sse: ["hi"] });
+		await goToGame(page);
 		await expect(page.locator("#dev-world-map")).toBeAttached();
 
-		await liftMobileBannerRowHide(page);
+		await page.locator("#banner-row").evaluate((row) => {
+			row.style.display = "block";
+		});
 		await expect(page.locator("#dev-world-map")).toBeVisible();
 
-		const probe = await page.evaluate(() => {
-			const container = document.querySelector<HTMLElement>("#dev-world-map");
-			const grid = container?.querySelector<HTMLElement>(".dev-map-grid");
-			const gridRect = grid?.getBoundingClientRect();
-			const containerRect = container?.getBoundingClientRect();
-			return {
-				cellCount: container?.querySelectorAll(".dev-map-cell").length ?? 0,
-				scrollWidth: container?.scrollWidth ?? 0,
-				clientWidth: container?.clientWidth ?? 0,
-				gridRectWidth: gridRect?.width ?? -1,
-				gridLeft: gridRect?.left ?? -1,
-				gridRight: gridRect?.right ?? -1,
-				containerLeft: containerRect?.left ?? -1,
-				containerRight: containerRect?.right ?? -1,
-			};
-		});
-
-		expect(probe.cellCount).toBe(ROOM_ROWS * ROOM_COLS);
-		expect(probe.gridRectWidth).toBeGreaterThan(0);
-
-		expect(probe.gridRight).toBeLessThanOrEqual(
-			probe.containerRight + SUBPIXEL_TOLERANCE_PX,
-		);
-		expect(probe.gridLeft).toBeGreaterThanOrEqual(
-			probe.containerLeft - SUBPIXEL_TOLERANCE_PX,
-		);
-		expect(probe.scrollWidth).toBeLessThanOrEqual(
-			probe.clientWidth + SUBPIXEL_TOLERANCE_PX,
-		);
-
-		await expectNoPageErrors(page, pageErrors);
+		const fit = await readGridFit(page);
+		expect(fit.gridWidth).toBeGreaterThan(0);
+		expectWholeGridInsideContainer(fit);
 	});
 });
 
@@ -575,30 +432,15 @@ test.describe("dev inspector daemon footer", () => {
 	test("a restored session fills the footer chips before any round runs", async ({
 		page,
 	}) => {
-		const pageErrors = collectPageErrors(page);
-
-		const { ids } = await goToGame(page, { sse: ["hi"] });
+		const { ids } = await goToGame(page);
 		const target = ids[0];
-		if (target === undefined) throw new Error("e2e: no Daemon ids");
 
-		const { sessionId, sealed } = await readActiveSessionEngine(page);
-		await writeActiveSessionEngine(page, sessionId, {
-			...sealed,
-			activeComplications: [
-				{ kind: "chat_lockout", target, resolveAtRound: 100 },
-			],
-		});
-
-		await page.reload();
-		await stubChatCompletions(page, ["hi"]);
-		await expect(page.locator("#composer")).toBeVisible();
+		await reloadWithEditedEngine(page, (sealed) =>
+			lockChatWith(sealed, target),
+		);
 
 		await expect(
-			page.locator(
-				`.ai-panel[data-ai="${target}"] [data-field="complication-chips"]`,
-			),
+			panelOf(page, target).locator('[data-field="complication-chips"]'),
 		).toHaveText("[chat-lock]");
-
-		await expectNoPageErrors(page, pageErrors);
 	});
 });

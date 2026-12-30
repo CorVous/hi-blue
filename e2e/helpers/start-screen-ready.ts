@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 
-export const START_SCREEN_BOOT_TIMEOUT_MS = 30_000;
+const START_SCREEN_BOOT_TIMEOUT_MS = 30_000;
 
 async function isShowingCapHit(page: Page): Promise<boolean> {
 	return page
@@ -9,12 +9,7 @@ async function isShowingCapHit(page: Page): Promise<boolean> {
 		.catch(() => false);
 }
 
-export async function waitForStartScreenReady(
-	page: Page,
-	timeoutMs: number = START_SCREEN_BOOT_TIMEOUT_MS,
-): Promise<ReturnType<Page["locator"]>> {
-	const beginBtn = page.locator("#begin");
-
+export async function waitForStartScreenReady(page: Page): Promise<void> {
 	try {
 		await page.waitForFunction(
 			() => {
@@ -26,7 +21,7 @@ export async function waitForStartScreenReady(
 				return loginRevealed && routerPublishedAView;
 			},
 			undefined,
-			{ timeout: timeoutMs },
+			{ timeout: START_SCREEN_BOOT_TIMEOUT_MS },
 		);
 	} catch (err) {
 		if (await isShowingCapHit(page)) {
@@ -38,6 +33,4 @@ export async function waitForStartScreenReady(
 		}
 		throw err;
 	}
-
-	return beginBtn;
 }

@@ -1,7 +1,18 @@
-import { expect, type Page, test } from "@playwright/test";
-import { getAiHandles, goToGame, stubChatCompletions } from "./helpers";
+import { expect, type Locator, type Page, test } from "@playwright/test";
+import {
+	findDaemonFile,
+	getAiHandles,
+	goToGame,
+	NO_LIMIT_BUT_THE_TEST_TIMEOUT,
+	PHONE_VIEWPORT,
+	reloadIntoGame,
+	requireActiveSessionId,
+	SUBPIXEL_TOLERANCE_PX,
+	sendMessage,
+	transcriptOf,
+} from "./helpers";
 
-test.use({ viewport: { width: 375, height: 667 } });
+test.use({ viewport: PHONE_VIEWPORT });
 
 const MAIN_PANEL_GRID_ROW = "1";
 
@@ -13,92 +24,71 @@ const BANNER_BLUE_RGB = "rgb(127, 182, 255)";
 
 const OK_GREEN_RGB = "rgb(141, 242, 127)";
 
-async function promoteToMainPanel(page: Page, mention: string): Promise<void> {
-	await page.locator("#prompt").fill(`${mention} hello`);
-	await page.waitForFunction(
-		() => document.querySelectorAll(".panel--addressed").length === 1,
+async function promoteToMainPanel(page: Page, name: string): Promise<void> {
+	await page.locator("#prompt").fill(`*${name} hello`);
+	await expect(page.locator(".panel--addressed")).toHaveCount(
+		1,
+		NO_LIMIT_BUT_THE_TEST_TIMEOUT,
 	);
 }
 
-async function waitForDaemonConversationSaved(
+async function expectMainPanelAboveStripCards(
+	page: Page,
+	mainPanelIndex: number,
+): Promise<void> {
+	const panels = await page.locator("article.ai-panel").evaluateAll((els) =>
+		els.map((el) => {
+			const { width, height } = el.getBoundingClientRect();
+			return { width, height, gridRow: getComputedStyle(el).gridRow };
+		}),
+	);
+	expect(panels).toHaveLength(3);
+	for (const [index, panel] of panels.entries()) {
+		if (index === mainPanelIndex) {
+			expect(panel.gridRow).toBe(MAIN_PANEL_GRID_ROW);
+			expect(panel.width).toBeGreaterThan(300);
+			expect(panel.height).toBeGreaterThan(200);
+		} else {
+			expect(panel.gridRow).toBe(STRIP_CARD_GRID_ROW);
+			expect(panel.width).toBeGreaterThan(100);
+		}
+	}
+}
+
+async function expectOneAiLineHolding(
 	page: Page,
 	aiId: string,
-): Promise<void> {
-	await page.waitForFunction(
-		(addressedAiId) => {
-			const sessionId = localStorage.getItem("hi-blue:active-session");
-			if (!sessionId) return false;
-			const daemonRaw = localStorage.getItem(
-				`hi-blue:sessions/${sessionId}/${addressedAiId}.txt`,
-			);
-			if (!daemonRaw) return false;
-			try {
-				const daemon = JSON.parse(daemonRaw) as {
-					conversationLog?: unknown[];
-				};
-				return (daemon.conversationLog?.length ?? 0) > 0;
-			} catch {
-				return false;
-			}
-		},
-		aiId,
-		{ timeout: 15_000 },
-	);
+	parts: string[],
+): Promise<Locator> {
+	const aiLine = transcriptOf(page, aiId)
+		.locator(".msg-line")
+		.filter({ has: page.locator(".msg-prefix") });
+	expect(await aiLine.count()).toBe(1);
+	const text = await aiLine.textContent();
+	for (const part of parts) expect(text).toContain(part);
+	return aiLine;
 }
 
 test("bento layout: panels have non-zero geometry inside their grid cells", async ({
 	page,
 }) => {
-	const handles = await goToGame(page, { sse: ["hi"] });
+	const { names } = await goToGame(page);
 
-	const noAddress = await page.evaluate(() => {
-		const panels = Array.from(
-			document.querySelectorAll<HTMLElement>("article.ai-panel"),
-		);
-		return panels.map((p) => {
-			const r = p.getBoundingClientRect();
-			return { w: r.width, h: r.height, gridRow: getComputedStyle(p).gridRow };
-		});
-	});
-	expect(noAddress[0]?.gridRow).toBe(MAIN_PANEL_GRID_ROW);
-	expect(noAddress[0]?.w).toBeGreaterThan(300);
-	expect(noAddress[0]?.h).toBeGreaterThan(200);
-	expect(noAddress[1]?.gridRow).toBe(STRIP_CARD_GRID_ROW);
-	expect(noAddress[1]?.w).toBeGreaterThan(100);
-	expect(noAddress[2]?.gridRow).toBe(STRIP_CARD_GRID_ROW);
-	expect(noAddress[2]?.w).toBeGreaterThan(100);
+	await expectMainPanelAboveStripCards(page, 0);
 
-	await promoteToMainPanel(page, handles.mention(1));
-	const addressed = await page.evaluate(() => {
-		const panels = Array.from(
-			document.querySelectorAll<HTMLElement>("article.ai-panel"),
-		);
-		return panels.map((p) => {
-			const r = p.getBoundingClientRect();
-			return {
-				w: r.width,
-				h: r.height,
-				gridRow: getComputedStyle(p).gridRow,
-				addressed: p.classList.contains("panel--addressed"),
-			};
-		});
-	});
-	expect(addressed[1]?.addressed).toBe(true);
-	expect(addressed[1]?.gridRow).toBe(MAIN_PANEL_GRID_ROW);
-	expect(addressed[1]?.w).toBeGreaterThan(300);
-	expect(addressed[1]?.h).toBeGreaterThan(200);
-	expect(addressed[0]?.gridRow).toBe(STRIP_CARD_GRID_ROW);
-	expect(addressed[0]?.w).toBeGreaterThan(100);
-	expect(addressed[2]?.gridRow).toBe(STRIP_CARD_GRID_ROW);
-	expect(addressed[2]?.w).toBeGreaterThan(100);
+	await promoteToMainPanel(page, names[1]);
+	await expect(page.locator("article.ai-panel").nth(1)).toHaveClass(
+		/panel--addressed/,
+	);
+	await expectMainPanelAboveStripCards(page, 1);
 });
 
 test("strip-card label: panel-name renders on the TOP edge, not the bottom", async ({
 	page,
 }) => {
-	const handles = await goToGame(page, { sse: ["hi"] });
+	const { names } = await goToGame(page);
 
-	await promoteToMainPanel(page, handles.mention(1));
+	await promoteToMainPanel(page, names[1]);
 
 	const labels = await page.evaluate(() => {
 		const all = Array.from(
@@ -137,17 +127,13 @@ test("strip-card label: panel-name renders on the TOP edge, not the bottom", asy
 test("strip-card preview: latest line visible + per-line ellipsis", async ({
 	page,
 }) => {
-	const handles = await goToGame(page, { sse: ["hi"] });
+	const { ids, names } = await goToGame(page);
 
-	await promoteToMainPanel(page, handles.mention(1));
+	await promoteToMainPanel(page, names[1]);
 
-	const stripId = handles.ids[0];
-	await page.evaluate((aiId) => {
-		const t = document.querySelector<HTMLElement>(
-			`[data-transcript="${aiId}"]`,
-		);
-		if (!t) throw new Error("transcript not found");
-		t.textContent = "";
+	const stripTranscript = transcriptOf(page, ids[0]);
+	await stripTranscript.evaluate((transcript) => {
+		transcript.textContent = "";
 		const lines = [
 			"> *one alpha\n",
 			"> *one bravo\n",
@@ -162,9 +148,9 @@ test("strip-card preview: latest line visible + per-line ellipsis", async ({
 			const div = document.createElement("div");
 			div.className = "msg-line";
 			div.textContent = text;
-			t.appendChild(div);
+			transcript.appendChild(div);
 		}
-	}, stripId);
+	});
 
 	const probe = await page.evaluate((aiId) => {
 		const panel = document.querySelector<HTMLElement>(
@@ -176,40 +162,30 @@ test("strip-card preview: latest line visible + per-line ellipsis", async ({
 		);
 		const last = lines[lines.length - 1];
 		const wide = lines.find((l) => l.textContent?.includes("charlie"));
-		const scrollRect = scroll?.getBoundingClientRect();
-		const lastRect = last?.getBoundingClientRect();
-		const wideRect = wide?.getBoundingClientRect();
+		const rectOf = (el: Element | undefined | null) => {
+			if (!el) return null;
+			const { top, bottom, width, height } = el.getBoundingClientRect();
+			return { top, bottom, width, height };
+		};
 		const wideCs = wide ? getComputedStyle(wide) : null;
 		return {
-			scrollRect: scrollRect && {
-				top: scrollRect.top,
-				bottom: scrollRect.bottom,
-				w: scrollRect.width,
-			},
+			scrollRect: rectOf(scroll),
 			lastText: last?.textContent ?? "",
-			lastRect: lastRect && {
-				top: lastRect.top,
-				bottom: lastRect.bottom,
-				w: lastRect.width,
-			},
-			wideText: wide?.textContent ?? "",
-			wideRect: wideRect && {
-				w: wideRect.width,
-				h: wideRect.height,
-			},
+			lastRect: rectOf(last),
+			wideRect: rectOf(wide),
 			wideWhiteSpace: wideCs?.whiteSpace ?? null,
 			wideTextOverflow: wideCs?.textOverflow ?? null,
 			wideOverflow: wideCs?.overflow ?? null,
 			wideScrollWidth: wide?.scrollWidth ?? 0,
 		};
-	}, stripId);
+	}, ids[0]);
 
 	expect(probe.lastText).toContain("LATEST_MARKER");
 	expect(probe.lastRect).toBeTruthy();
 	expect(probe.scrollRect).toBeTruthy();
 	if (!probe.lastRect || !probe.scrollRect) throw new Error("no rects");
 	expect(probe.lastRect.bottom).toBeLessThanOrEqual(
-		probe.scrollRect.bottom + 1,
+		probe.scrollRect.bottom + SUBPIXEL_TOLERANCE_PX,
 	);
 	expect(probe.lastRect.bottom).toBeGreaterThan(probe.scrollRect.top);
 
@@ -217,108 +193,78 @@ test("strip-card preview: latest line visible + per-line ellipsis", async ({
 	expect(probe.wideTextOverflow).toBe("ellipsis");
 	expect(probe.wideOverflow).toBe("hidden");
 	if (!probe.wideRect) throw new Error("no wide rect");
-	expect(probe.wideRect.h).toBeLessThan(ONE_LINE_HEIGHT_CEILING_PX);
-	expect(probe.wideScrollWidth).toBeGreaterThan(probe.wideRect.w);
+	expect(probe.wideRect.height).toBeLessThan(ONE_LINE_HEIGHT_CEILING_PX);
+	expect(probe.wideScrollWidth).toBeGreaterThan(probe.wideRect.width);
 
-	const mainWhiteSpace = await page.evaluate((aiId) => {
-		const panel = document.querySelector<HTMLElement>(
-			`.ai-panel[data-ai="${aiId}"]`,
-		);
-		const t = panel?.querySelector<HTMLElement>(".transcript");
-		if (t) {
-			const div = document.createElement("div");
-			div.className = "msg-line";
-			div.textContent = "main mode line\n";
-			t.appendChild(div);
-		}
-		const line = panel?.querySelector<HTMLElement>(".msg-line:last-child");
-		return line ? getComputedStyle(line).whiteSpace : null;
-	}, handles.ids[1]);
+	const mainWhiteSpace = await transcriptOf(page, ids[1]).evaluate(
+		(transcript) => {
+			const line = document.createElement("div");
+			line.className = "msg-line";
+			line.textContent = "main mode line\n";
+			transcript.appendChild(line);
+			return getComputedStyle(line).whiteSpace;
+		},
+	);
 	expect(mainWhiteSpace).toBe("pre-wrap");
 });
 
 test("strip-card preview: restored multi-line AI message stays in one msg-line", async ({
 	page,
 }) => {
-	const handles = await goToGame(page, {
+	const { ids, names } = await goToGame(page, {
 		sse: ["first line of saved msg\nsecond line\nthird"],
 	});
+	const aiId = ids[0];
 
-	await page.locator("#prompt").fill(`${handles.mention(0)} hi`);
-	await page.locator("#send").click();
-	const transcript0 = page.locator(`[data-transcript="${handles.ids[0]}"]`);
-	await expect(transcript0).toContainText("third");
-	await waitForDaemonConversationSaved(page, handles.ids[0]);
+	await sendMessage(page, `*${names[0]} hi`, NO_LIMIT_BUT_THE_TEST_TIMEOUT);
+	await expect(transcriptOf(page, aiId)).toContainText("third");
+	const sessionId = await requireActiveSessionId(page);
+	await expect
+		.poll(
+			async () =>
+				(await findDaemonFile(page, sessionId, aiId))?.conversationLog.length ??
+				0,
+			{ timeout: 15_000 },
+		)
+		.toBeGreaterThan(0);
 
-	await page.reload();
-	await stubChatCompletions(page, ["restubbed"]);
-	await expect(page.locator("#composer")).toBeVisible();
-	const handles2 = await getAiHandles(page);
+	await reloadIntoGame(page);
+	const { names: reloadNames } = await getAiHandles(page);
 
-	await promoteToMainPanel(page, handles2.mention(1));
+	await promoteToMainPanel(page, reloadNames[1]);
 
-	const restored = await page.evaluate((aiId) => {
-		const t = document.querySelector<HTMLElement>(
-			`[data-transcript="${aiId}"]`,
-		);
-		const lines = Array.from(
-			t?.querySelectorAll<HTMLElement>(".msg-line") ?? [],
-		);
-		const aiLines = lines.filter((l) => l.querySelector(".msg-prefix"));
-		const aiLine = aiLines[0];
-		return {
-			aiLineCount: aiLines.length,
-			aiLineText: aiLine?.textContent ?? "",
-			aiLineHeight: aiLine?.getBoundingClientRect().height ?? 0,
-		};
-	}, handles.ids[0]);
-
-	expect(restored.aiLineCount).toBe(1);
-	expect(restored.aiLineText).toContain("first line of saved msg");
-	expect(restored.aiLineText).toContain("second line");
-	expect(restored.aiLineText).toContain("third");
-	expect(restored.aiLineHeight).toBeLessThan(ONE_LINE_HEIGHT_CEILING_PX);
+	const aiLine = await expectOneAiLineHolding(page, aiId, [
+		"first line of saved msg",
+		"second line",
+		"third",
+	]);
+	const aiLineHeight = await aiLine.evaluate(
+		(line) => line.getBoundingClientRect().height,
+	);
+	expect(aiLineHeight).toBeLessThan(ONE_LINE_HEIGHT_CEILING_PX);
 });
 
 test("strip-card preview: streamed AI tokens with embedded \\n stay in one msg-line", async ({
 	page,
 }) => {
-	const handles = await goToGame(page, {
+	const { ids, names } = await goToGame(page, {
 		sse: ["first line of message\nsecond line\nthird"],
 	});
 
-	await page.locator("#prompt").fill(`${handles.mention(0)} hi`);
-	await page.locator("#send").click();
+	await sendMessage(page, `*${names[0]} hi`, NO_LIMIT_BUT_THE_TEST_TIMEOUT);
+	await expect(transcriptOf(page, ids[0])).toContainText("third");
 
-	const transcript = page.locator(`[data-transcript="${handles.ids[0]}"]`);
-	await expect(transcript).toContainText("third");
-
-	const lineShape = await page.evaluate((aiId) => {
-		const t = document.querySelector<HTMLElement>(
-			`[data-transcript="${aiId}"]`,
-		);
-		const lines = Array.from(
-			t?.querySelectorAll<HTMLElement>(".msg-line") ?? [],
-		);
-		const aiLine = lines.find((l) => l.querySelector(".msg-prefix"));
-		return {
-			lineCount: lines.length,
-			aiLineText: aiLine?.textContent ?? "",
-			aiMessageCount: lines.filter((l) => l.querySelector(".msg-prefix"))
-				.length,
-		};
-	}, handles.ids[0]);
-
-	expect(lineShape.aiMessageCount).toBe(1);
-	expect(lineShape.aiLineText).toContain("first line of message");
-	expect(lineShape.aiLineText).toContain("second line");
-	expect(lineShape.aiLineText).toContain("third");
+	await expectOneAiLineHolding(page, ids[0], [
+		"first line of message",
+		"second line",
+		"third",
+	]);
 });
 
 test("mobile header: HI-BLUE title visible left, cog right; compact topinfo", async ({
 	page,
 }) => {
-	await goToGame(page, { sse: ["hi"] });
+	await goToGame(page);
 
 	const probe = await page.evaluate(() => {
 		const title = document.querySelector<HTMLElement>(".mobile-title");

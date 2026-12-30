@@ -1,5 +1,10 @@
 import { expect, test } from "@playwright/test";
-import { goToGame, type ParsedBody, parseRequestBody } from "./helpers";
+import {
+	goToGame,
+	recordChatRequests,
+	sendMessage,
+	systemPromptOf,
+} from "./helpers";
 
 function blurbSentinelFor(personaId: string): string {
 	return `Synthesized blurb sentinel for ${personaId}.`;
@@ -8,41 +13,35 @@ function blurbSentinelFor(personaId: string): string {
 test("new-game synthesis blurbs land in turn-stream system prompts", async ({
 	page,
 }) => {
-	const observedStreamingBodies: NonNullable<ParsedBody>[] = [];
+	const streamingBodies = recordChatRequests(
+		page,
+		(body) => body?.stream === true,
+	);
 
-	const { ids, names } = await goToGame(page, {
-		synthesis: { blurb: blurbSentinelFor },
-		sse: (request) => {
-			const body = parseRequestBody(request);
-			if (body?.stream === true) observedStreamingBodies.push(body);
-			return ["ok"];
-		},
-	});
+	const { ids, names } = await goToGame(page, { blurbFor: blurbSentinelFor });
 
 	for (const id of ids) {
 		expect(id).toMatch(/^[a-z0-9]{4}$/);
 	}
 
-	await page.fill("#prompt", `*${names[0]} hi`);
-	await expect(page.locator("#send")).toBeEnabled();
-	await page.click("#send");
+	await sendMessage(page, `*${names[0]} hi`);
 
 	await expect
-		.poll(() => observedStreamingBodies.length, { timeout: 30_000 })
+		.poll(() => streamingBodies.length, { timeout: 30_000 })
 		.toBeGreaterThanOrEqual(3);
 
 	for (const id of ids) {
 		const sentinel = blurbSentinelFor(id);
-		const matchingBody = observedStreamingBodies.find(
-			(b) =>
-				(b.messages?.[0]?.content ?? "").includes(sentinel) ||
-				b.messages?.some(
+		const matchingBody = streamingBodies.find(
+			(body) =>
+				systemPromptOf(body).includes(sentinel) ||
+				body.messages?.some(
 					(m) => m.role === "system" && (m.content ?? "").includes(sentinel),
 				),
 		);
 		expect(
 			matchingBody,
-			`expected SSE body whose system prompt embeds synthesized blurb for ${id} (sentinel: "${sentinel}"). Observed ${observedStreamingBodies.length} bodies.`,
+			`expected SSE body whose system prompt embeds synthesized blurb for ${id} (sentinel: "${sentinel}"). Observed ${streamingBodies.length} bodies.`,
 		).toBeDefined();
 	}
 });

@@ -1,105 +1,88 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
-	classifyJsonRequest,
-	collectPageErrors,
-	expectNoPageErrors,
 	goToGame,
-	isJsonModeRequest,
-	parseRequestBody,
+	isDualContentPackRequest,
+	NO_LIMIT_BUT_THE_TEST_TIMEOUT,
+	nearlySpendBudget,
+	openPicker,
 	readActiveSessionEngine,
+	recordChatRequests,
+	reloadWithEditedEngine,
+	sendMessage,
+	TURN_ONE,
+	testExpectingNoPageErrors as test,
+	WIN_IMMEDIATELY_URL,
 	waitForActiveSessionEngine,
-	writeActiveSessionEngine,
 } from "./helpers";
 
 const WIN_LINE = "You have completed the objectives.";
 const BUDGET_EXHAUSTED_LINE = "You have hit your budget.";
-const NEARLY_SPENT_USD = 0.001;
-const FINAL_TURN_ONE = /TURN 0*1\b/;
+
+async function expectEndedOnTurnOne(
+	page: Page,
+	subtitle: string,
+): Promise<void> {
+	await expect(page.locator("#endgame-subtitle")).toHaveText(subtitle);
+	await expect(page.locator("#topinfo-left")).toHaveText(TURN_ONE);
+}
 
 test("a win shows the win line, the final turn and the final round's lines, and survives a reload", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	const { names } = await goToGame(page, {
-		url: "/?winImmediately=1",
+		url: WIN_IMMEDIATELY_URL,
 		sse: ["final ", "words"],
 	});
 
-	await page.fill("#prompt", `*${names[0]} hello`);
-	await page.click("#send");
+	await sendMessage(page, `*${names[0]} hello`, NO_LIMIT_BUT_THE_TEST_TIMEOUT);
 
 	await expect(page.locator("#endgame")).toBeVisible({ timeout: 30_000 });
-	await expect(page.locator("#endgame-subtitle")).toHaveText(WIN_LINE);
-	await expect(page.locator("#topinfo-left")).toHaveText(FINAL_TURN_ONE);
+	await expectEndedOnTurnOne(page, WIN_LINE);
 	await expect(page.locator("#endgame-final-round")).toBeVisible();
 	await expect(
 		page.locator("#endgame-final-lines .msg-line", { hasText: "final words" }),
 	).toHaveCount(3);
 
-	const { sealed } = await readActiveSessionEngine(page);
-	expect(sealed.isComplete).toBe(true);
+	expect((await readActiveSessionEngine(page)).isComplete).toBe(true);
 
 	await page.reload();
 
 	await expect(page.locator("#endgame")).toBeVisible({ timeout: 15_000 });
 	await expect(page.locator("#composer")).toBeHidden();
-	await expect(page.locator("#endgame-subtitle")).toHaveText(WIN_LINE);
-	await expect(page.locator("#topinfo-left")).toHaveText(FINAL_TURN_ONE);
-
-	await expectNoPageErrors(page, pageErrors);
+	await expectEndedOnTurnOne(page, WIN_LINE);
 });
 
 test("a budget-exhausted ending shows its own line", async ({ page }) => {
-	const pageErrors = collectPageErrors(page);
+	const { ids, names } = await goToGame(page);
 
-	const { names } = await goToGame(page, { sse: ["last ", "gasp"] });
+	await waitForActiveSessionEngine(page);
+	await reloadWithEditedEngine(
+		page,
+		(sealed) => {
+			for (const id of ids) nearlySpendBudget(sealed, id);
+		},
+		{ timeout: 15_000 },
+	);
 
-	const { sessionId, sealed } = await waitForActiveSessionEngine(page);
-	for (const budget of Object.values(sealed.budgets ?? {})) {
-		budget.remaining = NEARLY_SPENT_USD;
-	}
-	await writeActiveSessionEngine(page, sessionId, sealed);
-
-	await page.reload();
-	await expect(page.locator("#composer")).toBeVisible({ timeout: 15_000 });
-
-	await page.fill("#prompt", `*${names[0]} spend it`);
-	await expect(page.locator("#send")).toBeEnabled();
-	await page.click("#send");
+	await sendMessage(page, `*${names[0]} spend it`);
 
 	await expect(page.locator("#endgame")).toBeVisible({ timeout: 30_000 });
-	await expect(page.locator("#endgame-subtitle")).toHaveText(
-		BUDGET_EXHAUSTED_LINE,
-	);
-	await expect(page.locator("#topinfo-left")).toHaveText(FINAL_TURN_ONE);
+	await expectEndedOnTurnOne(page, BUDGET_EXHAUSTED_LINE);
 
 	await page.reload();
 
 	await expect(page.locator("#endgame")).toBeVisible({ timeout: 15_000 });
-	await expect(page.locator("#endgame-subtitle")).toHaveText(
-		BUDGET_EXHAUSTED_LINE,
-	);
-	await expect(page.locator("#topinfo-left")).toHaveText(FINAL_TURN_ONE);
-
-	await expectNoPageErrors(page, pageErrors);
+	await expectEndedOnTurnOne(page, BUDGET_EXHAUSTED_LINE);
 });
 
 test("re-entering the endgame without a reload does not stack its button handlers", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
-	const { names } = await goToGame(page, {
-		url: "/?winImmediately=1",
-		sse: ["bye"],
-	});
-	await page.fill("#prompt", `*${names[0]} hello`);
-	await page.click("#send");
+	const { names } = await goToGame(page, { url: WIN_IMMEDIATELY_URL });
+	await sendMessage(page, `*${names[0]} hello`, NO_LIMIT_BUT_THE_TEST_TIMEOUT);
 	await expect(page.locator("#endgame")).toBeVisible({ timeout: 30_000 });
 
-	await page.locator("#sessions-icon").click();
-	await expect(page.locator('main[data-view="sessions"]')).toBeAttached();
+	await openPicker(page);
 	await page.locator("#sessions-icon").click();
 	await expect(page.locator("#endgame")).toBeVisible({ timeout: 15_000 });
 	await expect(page.locator("#endgame-subtitle")).toHaveText(WIN_LINE);
@@ -112,20 +95,12 @@ test("re-entering the endgame without a reload does not stack its button handler
 	await expect(page.locator("#download-status")).toHaveText("Saved.");
 	await expect.poll(() => downloads).toBe(1);
 
-	let contentPackRequests = 0;
-	page.on("request", (request) => {
-		if (!request.url().includes("/v1/chat/completions")) return;
-		const body = parseRequestBody(request);
-		if (!isJsonModeRequest(body)) return;
-		const kind = classifyJsonRequest(body);
-		if (kind === "dual-content-pack") {
-			contentPackRequests++;
-		}
-	});
+	const contentPackRequests = recordChatRequests(
+		page,
+		isDualContentPackRequest,
+	);
 	await page.locator("#endgame-same-daemons-btn").click();
 	await expect(page.locator("#composer")).toBeVisible({ timeout: 15_000 });
-	expect(contentPackRequests).toBe(1);
+	expect(contentPackRequests).toHaveLength(1);
 	expect(downloads).toBe(1);
-
-	await expectNoPageErrors(page, pageErrors);
 });

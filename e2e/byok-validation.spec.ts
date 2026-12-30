@@ -1,63 +1,64 @@
-import { expect, type Route, test } from "@playwright/test";
-import { collectPageErrors, expectNoPageErrors, goToGame } from "./helpers";
+import { expect, type Page, type Route } from "@playwright/test";
+import {
+	goToGame,
+	OPENROUTER_KEY_STORAGE_KEY,
+	readStorageItem,
+	testExpectingNoPageErrors as test,
+} from "./helpers";
+
+const AUTH_KEY_URL = "https://openrouter.ai/api/v1/auth/key";
 
 const KEY_VALIDATION_TIMEOUT_MS = 15_000;
+
+async function submitKeyInDialog(page: Page, key: string): Promise<void> {
+	await page.click("#byok-cog");
+	await expect(page.locator("#byok-dialog")).toBeVisible();
+	await page.fill("#byok-key-input", key);
+	await page.click("#byok-validate-save");
+}
 
 test("a stalled key validation says it is in progress, then times out and frees the button", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	const authKeyRoutes: Route[] = [];
-	await page.route("https://openrouter.ai/api/v1/auth/key", (route) => {
+	await page.route(AUTH_KEY_URL, (route) => {
 		authKeyRoutes.push(route);
 	});
 
 	await page.clock.install();
 	await goToGame(page);
 
-	await page.click("#byok-cog");
-	await expect(page.locator("#byok-dialog")).toBeVisible();
-
-	await page.fill("#byok-key-input", "sk-or-v1-stalledkey");
-	await page.click("#byok-validate-save");
-	await expect(page.locator("#byok-status")).toHaveText("Validating…");
+	const status = page.locator("#byok-status");
+	await submitKeyInDialog(page, "sk-or-v1-stalledkey");
+	await expect(status).toHaveText("Validating…");
 	await expect.poll(() => authKeyRoutes.length).toBe(1);
 
 	await page.click("#byok-validate-save");
-	await expect(page.locator("#byok-status")).toHaveText(
-		"Validation in progress…",
-	);
+	await expect(status).toHaveText("Validation in progress…");
 	expect(authKeyRoutes.length).toBe(1);
 
 	await page.clock.runFor(KEY_VALIDATION_TIMEOUT_MS);
-	await expect(page.locator("#byok-status")).toContainText(
-		"Couldn't reach OpenRouter",
-	);
+	await expect(status).toContainText("Couldn't reach OpenRouter");
 	await expect(page.locator("#byok-save-unverified")).toBeVisible();
 
 	await page.click("#byok-validate-save");
-	await expect(page.locator("#byok-status")).toHaveText("Validating…");
+	await expect(status).toHaveText("Validating…");
 	await expect.poll(() => authKeyRoutes.length).toBe(2);
-
-	await expectNoPageErrors(page, pageErrors);
 });
 
 test("a validated key that the browser refuses to store says so instead of hanging on Validating…", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
-	await page.addInitScript(() => {
+	await page.addInitScript((refusedKey) => {
 		const realSetItem = Storage.prototype.setItem;
 		Storage.prototype.setItem = function (key: string, value: string) {
-			if (key === "openrouter_key") {
+			if (key === refusedKey) {
 				throw new DOMException("quota exceeded", "QuotaExceededError");
 			}
 			realSetItem.call(this, key, value);
 		};
-	});
-	await page.route("https://openrouter.ai/api/v1/auth/key", (route) =>
+	}, OPENROUTER_KEY_STORAGE_KEY);
+	await page.route(AUTH_KEY_URL, (route) =>
 		route.fulfill({
 			status: 200,
 			contentType: "application/json",
@@ -67,19 +68,11 @@ test("a validated key that the browser refuses to store says so instead of hangi
 	);
 
 	await goToGame(page);
-
-	await page.click("#byok-cog");
-	await expect(page.locator("#byok-dialog")).toBeVisible();
-	await page.fill("#byok-key-input", "sk-or-v1-blockedkey");
-	await page.click("#byok-validate-save");
+	await submitKeyInDialog(page, "sk-or-v1-blockedkey");
 
 	await expect(page.locator("#byok-status")).toContainText(
 		"Couldn't store the key",
 	);
 	await expect(page.locator("#byok-dialog")).toBeVisible();
-	expect(
-		await page.evaluate(() => localStorage.getItem("openrouter_key")),
-	).toBeNull();
-
-	await expectNoPageErrors(page, pageErrors);
+	expect(await readStorageItem(page, OPENROUTER_KEY_STORAGE_KEY)).toBeNull();
 });

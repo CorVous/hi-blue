@@ -34,11 +34,7 @@ const VISTA_RADIUS_SQUARED = 4;
 
 const OWN_CELL_LABEL = "Your cell";
 
-const LISTING_BULLET = "- ";
-
-const LISTING_LABEL_SEPARATOR = ": ";
-
-export function stepDelta(direction: CardinalDirection): {
+function stepDelta(direction: CardinalDirection): {
 	drow: number;
 	dcol: number;
 } {
@@ -52,6 +48,14 @@ export function stepDelta(direction: CardinalDirection): {
 		case "west":
 			return { drow: 0, dcol: -1 };
 	}
+}
+
+export function cellOneStepFrom(
+	start: GridPosition,
+	direction: CardinalDirection,
+): GridPosition {
+	const delta = stepDelta(direction);
+	return { row: start.row + delta.drow, col: start.col + delta.dcol };
 }
 
 export function isGridPosition(holder: unknown): holder is GridPosition {
@@ -74,6 +78,13 @@ export function inRoom(position: GridPosition): boolean {
 		position.col >= 0 &&
 		position.col < ROOM_SIDE_CELLS
 	);
+}
+
+export function isOpenRoomCell(
+	cell: GridPosition,
+	obstacles: GridPosition[],
+): boolean {
+	return inRoom(cell) && !obstacles.some((o) => positionsEqual(o, cell));
 }
 
 export function inVista(observer: GridPosition, cell: GridPosition): boolean {
@@ -146,31 +157,3 @@ export function vistaCells(observer: GridPosition): VistaCell[] {
 		};
 	});
 }
-
-export function listingLabels(listingBlock: string): string[] {
-	return listingBlock
-		.split("\n")
-		.filter((line) => line.startsWith(LISTING_BULLET))
-		.map((line) => {
-			const labelStart = LISTING_BULLET.length;
-			const labelEnd = line.indexOf(LISTING_LABEL_SEPARATOR);
-			return labelEnd === -1
-				? line.slice(labelStart)
-				: line.slice(labelStart, labelEnd);
-		});
-}
-
-export function sectionBetween(
-	text: string,
-	lastOpenMarker: string,
-	closeMarker: string,
-): string {
-	const start = text.lastIndexOf(lastOpenMarker);
-	if (start === -1) return "";
-	const end = text.indexOf(closeMarker, start);
-	if (end === -1) return "";
-	return text.slice(start + lastOpenMarker.length, end);
-}
-
-export const RELATIVE_DIRECTION_WORDS =
-	/\b(ahead|behind|forward|backward|left|right)\b/i;

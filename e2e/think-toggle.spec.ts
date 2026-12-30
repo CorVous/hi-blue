@@ -1,63 +1,36 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import {
-	collectPageErrors,
-	expectNoPageErrors,
+	type ChatRequestBody,
 	goToGame,
-	parseRequestBody,
+	isGameplayRequest,
+	recordChatRequests,
+	sendMessage,
+	testExpectingNoPageErrors as test,
 } from "./helpers";
+
+async function daemonRequestsOfOneRound(
+	page: Page,
+	url: string,
+): Promise<ChatRequestBody[]> {
+	const daemonRequests = recordChatRequests(page, isGameplayRequest);
+	const { names } = await goToGame(page, { url });
+	await sendMessage(page, `*${names[1]} hello`);
+	await expect.poll(() => daemonRequests.length).toBeGreaterThan(0);
+	return daemonRequests;
+}
 
 test("default daemon turns leave thinking on — requests do NOT include the reasoning field", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
-	const observedBodies: unknown[] = [];
-
-	const { names } = await goToGame(page, {
-		sse: (request) => {
-			observedBodies.push(parseRequestBody(request));
-			return ["greetings"];
-		},
-	});
-
-	await page.fill("#prompt", `*${names[1]} hello`);
-	await expect(page.locator("#send")).toBeEnabled();
-	await page.click("#send");
-
-	await expect.poll(() => observedBodies.length).toBeGreaterThan(0);
-
-	for (const body of observedBodies) {
+	for (const body of await daemonRequestsOfOneRound(page, "/")) {
 		expect(body).not.toHaveProperty("reasoning");
 	}
-
-	await expectNoPageErrors(page, pageErrors);
 });
 
 test("?think=0 turns thinking off — requests add reasoning:{enabled:false}", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
-	const observedBodies: Record<string, unknown>[] = [];
-
-	const { names } = await goToGame(page, {
-		url: "/?think=0",
-		sse: (request) => {
-			const parsed = parseRequestBody(request);
-			if (parsed && typeof parsed === "object") observedBodies.push(parsed);
-			return ["greetings"];
-		},
-	});
-
-	await page.fill("#prompt", `*${names[1]} hello`);
-	await expect(page.locator("#send")).toBeEnabled();
-	await page.click("#send");
-
-	await expect.poll(() => observedBodies.length).toBeGreaterThan(0);
-
-	for (const body of observedBodies) {
+	for (const body of await daemonRequestsOfOneRound(page, "/?think=0")) {
 		expect(body).toMatchObject({ reasoning: { enabled: false } });
 	}
-
-	await expectNoPageErrors(page, pageErrors);
 });

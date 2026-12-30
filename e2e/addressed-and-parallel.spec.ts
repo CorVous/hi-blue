@@ -1,10 +1,12 @@
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 import {
-	collectPageErrors,
-	expectNoPageErrors,
 	goToGame,
+	NO_LIMIT_BUT_THE_TEST_TIMEOUT,
+	readTranscripts,
 	renderedPlayerLine,
-} from "./helpers/index";
+	sendMessage,
+	testExpectingNoPageErrors as test,
+} from "./helpers";
 
 const COMPLETIONS_IN_CALL_ORDER = [
 	"alpha beta gamma",
@@ -15,32 +17,26 @@ const COMPLETIONS_IN_CALL_ORDER = [
 test("addressed message lands only on first panel; each call-order completion lands in exactly one panel", async ({
 	page,
 }) => {
-	const pageErrors = collectPageErrors(page);
-
 	let callIndex = 0;
 	const { ids, names } = await goToGame(page, {
 		sse: () => {
-			const text =
+			const completion =
 				COMPLETIONS_IN_CALL_ORDER[
-					callIndex % COMPLETIONS_IN_CALL_ORDER.length
-				] ?? COMPLETIONS_IN_CALL_ORDER[0];
-			callIndex++;
-			return (text as string).split(" ").map((w) => `${w} `);
+					callIndex++ % COMPLETIONS_IN_CALL_ORDER.length
+				] ?? "";
+			return completion.split(" ").map((word) => `${word} `);
 		},
 	});
 
 	const messageAfterMention = "hello first panel";
-	await page.fill("#prompt", `*${names[0]} ${messageAfterMention}`);
-	await page.click("#send");
+	await sendMessage(
+		page,
+		`*${names[0]} ${messageAfterMention}`,
+		NO_LIMIT_BUT_THE_TEST_TIMEOUT,
+	);
 
 	await page.waitForFunction(
-		({
-			completions,
-			aiIds,
-		}: {
-			completions: readonly string[];
-			aiIds: string[];
-		}) => {
+		({ completions, aiIds }) => {
 			const texts = aiIds.map(
 				(ai) =>
 					document.querySelector(`[data-transcript="${ai}"]`)?.textContent ??
@@ -52,28 +48,15 @@ test("addressed message lands only on first panel; each call-order completion la
 		{ timeout: 30_000 },
 	);
 
-	const firstTranscript = await page
-		.locator(`[data-transcript="${ids[0]}"]`)
-		.textContent();
-	const secondTranscript = await page
-		.locator(`[data-transcript="${ids[1]}"]`)
-		.textContent();
-	const thirdTranscript = await page
-		.locator(`[data-transcript="${ids[2]}"]`)
-		.textContent();
+	const transcripts = await readTranscripts(page, ids);
+	const [firstTranscript = "", secondTranscript, thirdTranscript] = transcripts;
 
 	const playerLine = renderedPlayerLine(messageAfterMention);
-	const playerLineOccurrences =
-		(firstTranscript ?? "").split(playerLine).length - 1;
+	const playerLineOccurrences = firstTranscript.split(playerLine).length - 1;
 	expect(playerLineOccurrences).toBe(1);
-	expect(secondTranscript ?? "").not.toContain(playerLine);
-	expect(thirdTranscript ?? "").not.toContain(playerLine);
+	expect(secondTranscript).not.toContain(playerLine);
+	expect(thirdTranscript).not.toContain(playerLine);
 
-	const transcripts = [
-		firstTranscript ?? "",
-		secondTranscript ?? "",
-		thirdTranscript ?? "",
-	];
 	for (const completion of COMPLETIONS_IN_CALL_ORDER) {
 		const count = transcripts.filter((t) => t.includes(completion)).length;
 		expect(
@@ -81,6 +64,4 @@ test("addressed message lands only on first panel; each call-order completion la
 			`Completion "${completion}" should appear in exactly 1 transcript`,
 		).toBe(1);
 	}
-
-	await expectNoPageErrors(page, pageErrors);
 });
