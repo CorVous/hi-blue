@@ -256,6 +256,13 @@ waits on `#stage[data-round-in-flight]` to clear instead of a fixed sleep. If
 the attribute never appears within 5 s, the round never started, and waiting
 longer would not help.
 
+## `.github/workflows/ci.yml`
+
+The `smoke` job is pinned to `ubuntu-24.04` because `playwright install
+--with-deps` only supports the Ubuntu versions its release knows. Playwright
+1.59.1 stops at 24.04, and `ubuntu-latest` has moved to 26.04. The pin can go
+once Playwright is upgraded to a version that supports the newer image.
+
 ## `.github/workflows/deploy-worker.yml`
 
 The deploy job runs on a manual dispatch, or after the CI workflow finishes on
