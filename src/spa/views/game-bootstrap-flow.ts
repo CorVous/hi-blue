@@ -316,7 +316,8 @@ function handleBootstrapFailure(
 		abandonBootstrap(ctx.root);
 		return;
 	}
-	showWhatBlocksFlow(doc, flow);
+	const pickerCoversGame = ctx.root.dataset.view === "sessions";
+	if (!pickerCoversGame) showWhatBlocksFlow(doc, flow);
 }
 
 function recoveryCopy(err: unknown): { title: string; cause: string } {
