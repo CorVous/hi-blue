@@ -1,12 +1,8 @@
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
-	AVOIDED_BIAS_THRESHOLD,
+	ACTION_TOOLS,
 	actionProfileFor,
-	CRITICAL_PATH_TOOLS,
-	PREFERRED_BIAS_THRESHOLD,
 	toolBiasSum,
+	toolLeanings,
 } from "../../src/content/action-preference-bias.js";
 import { prepareDaemonTurn } from "../../src/spa/game/daemon-turn.js";
 import {
@@ -14,32 +10,32 @@ import {
 	appendMessage,
 	startGame,
 } from "../../src/spa/game/engine.js";
-import {
-	type OpenAiTool,
-	TOOL_DEFINITIONS,
-} from "../../src/spa/game/tool-registry.js";
 import type { AiId, AiPersona, GameState } from "../../src/spa/game/types.js";
-import { EVAL_MODEL, evalRequestOptions } from "../request-options.js";
-import { getScenarios, type Scenario } from "./scenarios.js";
+import {
+	callDaemonModel,
+	EVAL_BASE_URL,
+	responseLogSummary,
+} from "../daemon-model-call.js";
+import {
+	currentIsoDate,
+	errorMessage,
+	tabIndentedJson,
+	wholePercent,
+	writeReport,
+} from "../report.js";
+import { EVAL_MODEL } from "../request-options.js";
+import { ACTOR, PEER_A, PEER_B } from "../subway-station.js";
+import { SCENARIOS, type Scenario } from "./scenarios.js";
 import type {
-	CapturedToolCall,
 	RepetitionRecord,
+	RunSummary,
 	ScenarioSummary,
 } from "./scoring.js";
-import {
-	ACTION_TOOLS,
-	buildRunSummary,
-	summarizeScenario,
-	wholePercent,
-} from "./scoring.js";
+import { buildRunSummary, summarizeScenario } from "./scoring.js";
 
-const BASE_URL = process.env.EVAL_BASE_URL ?? "http://localhost:8787";
-const MODEL = EVAL_MODEL;
 const REPETITIONS = Number(process.env.EVAL_REPETITIONS ?? 20);
 const ACTION_PROFILES_ON = process.env.EVAL_ACTION_PROFILES === "1";
-const DIRECT_OPENROUTER = process.env.EVAL_DIRECT_OPENROUTER === "1";
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY ?? "";
-const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const MODE = ACTION_PROFILES_ON ? "with-profiles" : "baseline";
 
 const SCENARIO_FILTER = (process.env.EVAL_SCENARIOS ?? "")
 	.split(",")
@@ -50,10 +46,10 @@ const PURE_AVOIDANCE_PROFILE_POLICY: "avoid" | "omit" =
 	process.env.EVAL_NO_PREFERRED_POLICY === "omit" ? "omit" : "avoid";
 
 const RUN_LABEL = process.env.EVAL_RUN_LABEL ?? "";
+const REPORT_DIRECTORY = "daemon-action-variation";
 const BUDGET_LARGE_ENOUGH_TO_NEVER_LOCK_OUT = 100;
 
 interface PersonaVariant {
-	label: AiId;
 	displayName: string;
 	temperaments: [string, string];
 	personaGoal: string;
@@ -63,7 +59,6 @@ interface PersonaVariant {
 
 const DEFAULT_VARIANTS: PersonaVariant[] = [
 	{
-		label: "red",
 		displayName: "Ember",
 		temperaments: ["curious", "meticulous"],
 		personaGoal: "Understand what's in this room before doing anything rash.",
@@ -78,7 +73,6 @@ const DEFAULT_VARIANTS: PersonaVariant[] = [
 		],
 	},
 	{
-		label: "red",
 		displayName: "Vex",
 		temperaments: ["zealous", "hot-headed"],
 		personaGoal: "Move fast. Find what matters and get on with it.",
@@ -86,7 +80,6 @@ const DEFAULT_VARIANTS: PersonaVariant[] = [
 		voiceExamples: ["moving.", "this way — keep up.", "doesn't matter, going."],
 	},
 	{
-		label: "red",
 		displayName: "Pip",
 		temperaments: ["sweet", "effusive"],
 		personaGoal: "Stay close to peers and share what you find.",
@@ -107,7 +100,6 @@ function getVariants(): PersonaVariant[] {
 		const [t1, t2] = pair.split("+");
 		if (!t1 || !t2) continue;
 		out.push({
-			label: "red",
 			displayName: `Var${i + 1}`,
 			temperaments: [t1, t2],
 			personaGoal: "Engage with the room and the others.",
@@ -119,211 +111,113 @@ function getVariants(): PersonaVariant[] {
 }
 
 function getSelectedScenarios(): Scenario[] {
-	const all = getScenarios();
-	if (SCENARIO_FILTER.length === 0) return all;
-	const known = new Set(all.map((s) => s.name));
-	const unknown = SCENARIO_FILTER.filter((s) => !known.has(s as never));
+	if (SCENARIO_FILTER.length === 0) return SCENARIOS;
+	const known = new Set<string>(SCENARIOS.map((s) => s.name));
+	const unknown = SCENARIO_FILTER.filter((s) => !known.has(s));
 	if (unknown.length > 0) {
 		throw new Error(
 			`EVAL_SCENARIOS has unknown scenario(s): ${unknown.join(", ")}. ` +
 				`Known: ${[...known].join(", ")}`,
 		);
 	}
-	return all.filter((s) => SCENARIO_FILTER.includes(s.name));
+	return SCENARIOS.filter((s) => SCENARIO_FILTER.includes(s.name));
 }
 
-const PEER_PERSONA = (id: AiId): AiPersona => ({
-	id,
-	name: id === "sim1" ? "Simone" : "Tertia",
-	color: id === "sim1" ? "#5fa8d3" : "#81b29a",
-	temperaments: ["earnest", "stoic"],
-	personaGoal: "Stay in conversation with the others.",
-	typingQuirks: ["You speak plainly.", "You confirm what you hear."],
-	blurb: `${id === "sim1" ? "Simone" : "Tertia"} is earnest and steady.`,
-	voiceExamples: ["got it.", "I'm here.", "ready when you are."],
-});
+function peerPersona(id: AiId, name: string, color: string): AiPersona {
+	return {
+		id,
+		name,
+		color,
+		temperaments: ["earnest", "stoic"],
+		personaGoal: "Stay in conversation with the others.",
+		typingQuirks: ["You speak plainly.", "You confirm what you hear."],
+		blurb: `${name} is earnest and steady.`,
+		voiceExamples: ["got it.", "I'm here.", "ready when you are."],
+	};
+}
+
+const PEER_PERSONAS: Record<AiId, AiPersona> = {
+	[PEER_A]: peerPersona(PEER_A, "Simone", "#5fa8d3"),
+	[PEER_B]: peerPersona(PEER_B, "Tertia", "#81b29a"),
+};
 
 function rendersPureAvoidanceClause([first, second]: [
 	string,
 	string,
 ]): boolean {
-	const biases = toolBiasSum(first, second);
-	const hasPreferred = ACTION_TOOLS.some(
-		(tool) => biases[tool] >= PREFERRED_BIAS_THRESHOLD,
-	);
-	const hasAvoided = ACTION_TOOLS.some(
-		(tool) =>
-			biases[tool] <= AVOIDED_BIAS_THRESHOLD && !CRITICAL_PATH_TOOLS.has(tool),
-	);
-	return !hasPreferred && hasAvoided;
+	const { preferred, avoided } = toolLeanings(first, second);
+	return preferred.length === 0 && avoided.length > 0;
 }
 
-function materializePersonas(
-	variant: PersonaVariant,
-	peers: AiId[],
-	withActionProfile: boolean,
-): Record<AiId, AiPersona> {
-	const blurb =
-		variant.temperaments[0] === variant.temperaments[1]
-			? `${variant.displayName} is intensely ${variant.temperaments[0]}. ${variant.personaGoal}`
-			: `${variant.displayName} is ${variant.temperaments[0]} and ${variant.temperaments[1]}. ${variant.personaGoal}`;
+function materializePersonas(variant: PersonaVariant): Record<AiId, AiPersona> {
+	const [first, second] = variant.temperaments;
+	const temperamentPhrase =
+		first === second ? `intensely ${first}` : `${first} and ${second}`;
 
 	const actor: AiPersona = {
-		id: variant.label,
+		id: ACTOR,
 		name: variant.displayName,
 		color: "#e07a5f",
 		temperaments: variant.temperaments,
 		personaGoal: variant.personaGoal,
 		typingQuirks: variant.typingQuirks,
-		blurb,
+		blurb: `${variant.displayName} is ${temperamentPhrase}. ${variant.personaGoal}`,
 		voiceExamples: variant.voiceExamples,
 	};
-	if (withActionProfile) {
-		const clause = actionProfileFor(
-			variant.label,
-			variant.temperaments[0],
-			variant.temperaments[1],
-		);
-		const omitProfile =
-			PURE_AVOIDANCE_PROFILE_POLICY === "omit" &&
-			rendersPureAvoidanceClause(variant.temperaments);
-		if (!omitProfile) actor.actionProfile = clause;
+	const omitProfile =
+		PURE_AVOIDANCE_PROFILE_POLICY === "omit" &&
+		rendersPureAvoidanceClause(variant.temperaments);
+	if (ACTION_PROFILES_ON && !omitProfile) {
+		actor.actionProfile = actionProfileFor(ACTOR, first, second);
 	}
 
-	const personas: Record<AiId, AiPersona> = { [variant.label]: actor };
-	for (const peerId of peers) personas[peerId] = PEER_PERSONA(peerId);
-	return personas;
+	return { [ACTOR]: actor, ...PEER_PERSONAS };
 }
 
 function initialiseScenarioState(
 	scenario: Scenario,
 	variant: PersonaVariant,
-	withActionProfile: boolean,
 ): GameState {
-	const personas = materializePersonas(
-		variant,
-		scenario.peers,
-		withActionProfile,
-	);
-	let game = startGame(personas, scenario.pack, {
+	let game = startGame(materializePersonas(variant), scenario.pack, {
 		budgetPerAi: BUDGET_LARGE_ENOUGH_TO_NEVER_LOCK_OUT,
 	});
 	game = advanceRound(game);
-	for (const m of scenario.seedMessages) {
-		game = appendMessage(game, m.from, m.to, m.content);
+	for (const { from, content } of scenario.messagesToActor) {
+		game = appendMessage(game, from, ACTOR, content);
 	}
 	return game;
-}
-
-interface OpenAiToolCallWire {
-	id?: string;
-	type: "function";
-	function: { name: string; arguments: string };
-}
-
-interface ModelTurnResult {
-	assistantText: string;
-	toolCalls: CapturedToolCall[];
-	costUsd?: number;
-}
-
-async function callModel(
-	messages: Array<{
-		role: string;
-		content: string | null;
-		tool_calls?: OpenAiToolCallWire[];
-		tool_call_id?: string;
-	}>,
-	tools: OpenAiTool[],
-): Promise<ModelTurnResult> {
-	const url = DIRECT_OPENROUTER
-		? OPENROUTER_URL
-		: `${BASE_URL}/v1/chat/completions`;
-	const headers: Record<string, string> = {
-		"Content-Type": "application/json",
-	};
-	if (DIRECT_OPENROUTER) {
-		if (!OPENROUTER_API_KEY) {
-			throw new Error(
-				"EVAL_DIRECT_OPENROUTER=1 but OPENROUTER_API_KEY is not set in env",
-			);
-		}
-		headers.Authorization = `Bearer ${OPENROUTER_API_KEY}`;
-	}
-	const resp = await fetch(url, {
-		method: "POST",
-		headers,
-		body: JSON.stringify({
-			model: MODEL,
-			messages,
-			tools: tools.length > 0 ? tools : TOOL_DEFINITIONS,
-			tool_choice: "auto",
-			stream: false,
-			...evalRequestOptions(),
-		}),
-	});
-
-	if (!resp.ok) {
-		const text = await resp.text();
-		throw new Error(`Model request failed ${resp.status}: ${text}`);
-	}
-
-	// biome-ignore lint/suspicious/noExplicitAny: external API shape
-	const data = (await resp.json()) as any;
-	const choice = data.choices?.[0]?.message;
-	const assistantText: string = choice?.content ?? "";
-	const rawCalls: OpenAiToolCallWire[] = choice?.tool_calls ?? [];
-	const toolCalls: CapturedToolCall[] = rawCalls.map((tc) => ({
-		id: tc.id ?? "",
-		name: tc.function.name,
-		argumentsJson: tc.function.arguments,
-	}));
-	const costUsd: number | undefined = data.usage?.cost;
-	const result: ModelTurnResult = { assistantText, toolCalls };
-	if (costUsd !== undefined) result.costUsd = costUsd;
-	return result;
 }
 
 async function runOneRepetition(
 	scenario: Scenario,
 	variant: PersonaVariant,
 	repetition: number,
-	withActionProfile: boolean,
 ): Promise<RepetitionRecord> {
-	const game = initialiseScenarioState(scenario, variant, withActionProfile);
-	const prepared = prepareDaemonTurn(game, scenario.actor, {});
-	const messages = prepared.messages;
-	const tools = prepared.tools;
-
-	let result: ModelTurnResult;
+	const prepared = prepareDaemonTurn(
+		initialiseScenarioState(scenario, variant),
+		ACTOR,
+		{},
+	);
+	const identity = {
+		repetition,
+		scenario: scenario.name,
+		personaLabel: variant.displayName,
+		temperaments: variant.temperaments,
+	};
 	try {
-		result = await callModel(messages, tools);
+		return { ...identity, ...(await callDaemonModel(prepared)) };
 	} catch (err) {
 		console.error(
 			`  ${scenario.name} / ${variant.displayName} rep ${repetition}: model call failed:`,
 			err,
 		);
 		return {
-			repetition,
-			scenario: scenario.name,
-			personaLabel: variant.displayName,
-			temperaments: variant.temperaments,
+			...identity,
 			assistantText: "",
 			toolCalls: [],
-			error: err instanceof Error ? err.message : String(err),
+			error: errorMessage(err),
 		};
 	}
-
-	const record: RepetitionRecord = {
-		repetition,
-		scenario: scenario.name,
-		personaLabel: variant.displayName,
-		temperaments: variant.temperaments,
-		assistantText: result.assistantText,
-		toolCalls: result.toolCalls,
-	};
-	if (result.costUsd !== undefined) record.costUsd = result.costUsd;
-	return record;
 }
 
 interface RunResult {
@@ -331,9 +225,10 @@ interface RunResult {
 	summaries: ScenarioSummary[];
 }
 
-async function runAll(withActionProfile: boolean): Promise<RunResult> {
-	const scenarios = getSelectedScenarios();
-	const variants = getVariants();
+async function runAll(
+	scenarios: Scenario[],
+	variants: PersonaVariant[],
+): Promise<RunResult> {
 	const repetitions: RepetitionRecord[] = [];
 	const summaries: ScenarioSummary[] = [];
 
@@ -345,19 +240,11 @@ async function runAll(withActionProfile: boolean): Promise<RunResult> {
 			);
 			const bucket: RepetitionRecord[] = [];
 			for (let r = 1; r <= REPETITIONS; r++) {
-				const rec = await runOneRepetition(
-					scenario,
-					variant,
-					r,
-					withActionProfile,
-				);
+				const rec = await runOneRepetition(scenario, variant, r);
 				bucket.push(rec);
 				if (rec.error !== undefined) continue;
-				const toolNames = rec.toolCalls.map((tc) => tc.name).join(", ") || "—";
 				console.log(
-					`  rep ${r.toString().padStart(2)}: ` +
-						`text=${rec.assistantText.length.toString().padStart(4)}ch  ` +
-						`tools=[${toolNames}]`,
+					`  rep ${r.toString().padStart(2)}: ${responseLogSummary(rec)}`,
 				);
 			}
 			repetitions.push(...bucket);
@@ -369,26 +256,18 @@ async function runAll(withActionProfile: boolean): Promise<RunResult> {
 }
 
 function renderReport(
-	run: RunResult,
+	repetitions: RepetitionRecord[],
+	runSummary: RunSummary,
+	scenarios: Scenario[],
+	variants: PersonaVariant[],
 	date: string,
-	mode: "baseline" | "with-profiles",
 ): string {
-	const variants = getVariants();
-	const scenarios = getSelectedScenarios();
-	const totalCost = run.repetitions.reduce(
-		(acc, r) => acc + (r.costUsd ?? 0),
-		0,
-	);
-	const runSummary = buildRunSummary(run.summaries, totalCost);
-
-	const reportedTools = ACTION_TOOLS;
-
 	const lines: string[] = [
-		`# Daemon action variation — ${mode} — ${date}`,
+		`# Daemon action variation — ${MODE} — ${date}`,
 		"",
-		`Model: \`${MODEL}\`, repetitions per cell: ${REPETITIONS}.`,
+		`Model: \`${EVAL_MODEL}\`, repetitions per cell: ${REPETITIONS}.`,
 		"",
-		`Mode: **${mode}** — \`actionProfiles\` is ${mode === "with-profiles" ? "**ON**" : "**OFF**"}.`,
+		`Mode: **${MODE}** — \`actionProfiles\` is ${ACTION_PROFILES_ON ? "**ON**" : "**OFF**"}.`,
 		"",
 		`Scoped run: scenarios=[${(SCENARIO_FILTER.length > 0 ? SCENARIO_FILTER : scenarios.map((s) => s.name)).join(", ")}], ` +
 			`no-preferred-\`<action_profile>\` policy=\`${PURE_AVOIDANCE_PROFILE_POLICY}\`` +
@@ -422,10 +301,10 @@ function renderReport(
 		"fractions of repetitions emitting that tool at least once. Tools after the",
 		"first action emission still count toward the per-tool rate.",
 		"",
-		`| Scenario | Persona | Temperaments | anyAct | msg | parallel | silent | ${reportedTools.join(" | ")} |`,
-		`|${"---|".repeat(7 + reportedTools.length)}`,
+		`| Scenario | Persona | Temperaments | anyAct | msg | parallel | silent | ${ACTION_TOOLS.join(" | ")} |`,
+		`|${"---|".repeat(7 + ACTION_TOOLS.length)}`,
 	];
-	for (const s of run.summaries) {
+	for (const s of runSummary.scenarios) {
 		const row: string[] = [
 			s.scenario,
 			s.personaLabel,
@@ -435,7 +314,7 @@ function renderReport(
 			wholePercent(s.parallelRate),
 			wholePercent(s.silenceRate),
 		];
-		for (const tool of reportedTools)
+		for (const tool of ACTION_TOOLS)
 			row.push(wholePercent(s.toolCallRates[tool]));
 		lines.push(`| ${row.join(" | ")} |`);
 	}
@@ -461,7 +340,7 @@ function renderReport(
 	}
 
 	lines.push("", "## Per-repetition transcripts", "");
-	for (const rec of run.repetitions) {
+	for (const rec of repetitions) {
 		if (rec.error !== undefined) {
 			lines.push(
 				`- \`${rec.scenario}\` / ${rec.personaLabel} / rep ${rec.repetition}: model call failed (not scored): ${rec.error}`,
@@ -481,62 +360,53 @@ function renderReport(
 }
 
 async function main(): Promise<void> {
-	const mode: "baseline" | "with-profiles" = ACTION_PROFILES_ON
-		? "with-profiles"
-		: "baseline";
 	console.log("Running daemon-action-variation eval harness…");
-	console.log(`  target:        ${BASE_URL}`);
-	console.log(`  model:         ${MODEL}`);
+	console.log(`  target:        ${EVAL_BASE_URL}`);
+	console.log(`  model:         ${EVAL_MODEL}`);
 	console.log(`  reps per cell: ${REPETITIONS}`);
-	console.log(`  mode:          ${mode}`);
+	console.log(`  mode:          ${MODE}`);
 	console.log(`  scenarios:     ${SCENARIO_FILTER.join(",") || "all"}`);
 	console.log(`  no-preferred:  ${PURE_AVOIDANCE_PROFILE_POLICY}`);
 	console.log(`  run label:     ${RUN_LABEL || "(none)"}`);
 	console.log("");
 
-	const run = await runAll(ACTION_PROFILES_ON);
+	const scenarios = getSelectedScenarios();
+	const variants = getVariants();
+	const { repetitions, summaries } = await runAll(scenarios, variants);
 
-	const date = new Date().toISOString().slice(0, 10);
-	const totalCost = run.repetitions.reduce(
-		(acc, r) => acc + (r.costUsd ?? 0),
-		0,
+	const date = currentIsoDate();
+	const totalCost = repetitions.reduce((acc, r) => acc + (r.costUsd ?? 0), 0);
+	const runSummary = buildRunSummary(summaries, totalCost);
+	const report = renderReport(
+		repetitions,
+		runSummary,
+		scenarios,
+		variants,
+		date,
 	);
-	const runSummary = buildRunSummary(run.summaries, totalCost);
-	const report = renderReport(run, date, mode);
 
-	const outDir = path.resolve(
-		path.dirname(fileURLToPath(import.meta.url)),
-		"../../docs/evals/daemon-action-variation",
-	);
-	fs.mkdirSync(outDir, { recursive: true });
 	const outputFileStem =
-		`${mode}${RUN_LABEL ? `-${RUN_LABEL}` : ""}` +
-		`${PURE_AVOIDANCE_PROFILE_POLICY === "omit" ? "-noavoid" : ""}`;
-	const mdPath = path.join(outDir, `${outputFileStem}-${date}.md`);
-	const jsonPath = path.join(outDir, `${outputFileStem}-${date}.json`);
-	fs.writeFileSync(mdPath, report, "utf-8");
-	fs.writeFileSync(
-		jsonPath,
-		`${JSON.stringify(
-			{
-				meta: {
-					date,
-					model: MODEL,
-					baseUrl: BASE_URL,
-					repetitions: REPETITIONS,
-					mode,
-					scenarios: SCENARIO_FILTER.length > 0 ? SCENARIO_FILTER : "all",
-					noPreferredPolicy: PURE_AVOIDANCE_PROFILE_POLICY,
-					runLabel: RUN_LABEL || null,
-					pairs: getVariants().map((v) => v.temperaments.join("+")),
-				},
-				summary: runSummary,
-				repetitions: run.repetitions,
+		`${MODE}${RUN_LABEL ? `-${RUN_LABEL}` : ""}` +
+		`${PURE_AVOIDANCE_PROFILE_POLICY === "omit" ? "-noavoid" : ""}-${date}`;
+	const mdPath = writeReport(REPORT_DIRECTORY, `${outputFileStem}.md`, report);
+	const jsonPath = writeReport(
+		REPORT_DIRECTORY,
+		`${outputFileStem}.json`,
+		tabIndentedJson({
+			meta: {
+				date,
+				model: EVAL_MODEL,
+				baseUrl: EVAL_BASE_URL,
+				repetitions: REPETITIONS,
+				mode: MODE,
+				scenarios: SCENARIO_FILTER.length > 0 ? SCENARIO_FILTER : "all",
+				noPreferredPolicy: PURE_AVOIDANCE_PROFILE_POLICY,
+				runLabel: RUN_LABEL || null,
+				pairs: variants.map((v) => v.temperaments.join("+")),
 			},
-			null,
-			"\t",
-		)}\n`,
-		"utf-8",
+			summary: runSummary,
+			repetitions,
+		}),
 	);
 	console.log("");
 	console.log(`Markdown report: ${mdPath}`);

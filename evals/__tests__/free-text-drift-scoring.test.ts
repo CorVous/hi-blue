@@ -5,10 +5,10 @@ import {
 	looksLikeFreeTextAction,
 	looksLikeFreeTextMessage,
 	messageRecipientCounts,
-	parseToolCallDetail,
 	rollingSilenceRate,
 	summarizeRun,
 } from "../free-text-drift/scoring.js";
+import { parseToolCallDetail } from "../tool-call-detail.js";
 
 describe("parseToolCallDetail", () => {
 	it("extracts direction from a go tool call", () => {
@@ -260,13 +260,10 @@ describe("rollingSilenceRate", () => {
 			},
 		];
 		const windows = rollingSilenceRate(turns, 3);
-		expect(windows.length).toBe(2);
-		// biome-ignore lint/style/noNonNullAssertion: bounded by length check above
-		expect(windows[0]!.silenceRate).toBeCloseTo(2 / 3);
-		// biome-ignore lint/style/noNonNullAssertion: bounded by length check above
-		expect(windows[1]!.silenceRate).toBe(0);
-		// biome-ignore lint/style/noNonNullAssertion: bounded by length check above
-		expect(windows[1]!.messageSilenceRate).toBe(0);
+		expect(windows).toMatchObject([
+			{ silenceRate: expect.closeTo(2 / 3) },
+			{ silenceRate: 0, messageSilenceRate: 0 },
+		]);
 	});
 
 	it("distinguishes silenceRate (no tool) from messageSilenceRate (no message)", () => {
@@ -281,10 +278,7 @@ describe("rollingSilenceRate", () => {
 			},
 		];
 		const windows = rollingSilenceRate(turns, 5);
-		// biome-ignore lint/style/noNonNullAssertion: bounded by length check above
-		expect(windows[0]!.silenceRate).toBe(0);
-		// biome-ignore lint/style/noNonNullAssertion: bounded by length check above
-		expect(windows[0]!.messageSilenceRate).toBe(1);
+		expect(windows).toMatchObject([{ silenceRate: 0, messageSilenceRate: 1 }]);
 	});
 
 	it("returns [] for empty input or non-positive window size", () => {

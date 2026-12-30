@@ -3,9 +3,28 @@
 The harnesses under `evals/` drive the real game engine against a live model
 (`PINNED_MODEL` unless `EVAL_MODEL` overrides it) and write dated reports to `docs/evals/`.
 They are not part of CI, but `tsconfig.tools.json` typechecks them. The scoring
-modules and `env-knobs.ts` are unit-tested from `evals/__tests__/` so their
-heuristics cannot rot without anyone noticing. The scoring modules are pure: no I/O and no
+modules and the shared modules with logic in them (`env-knobs.ts`, `counts.ts`,
+`daemon-model-call.ts`) are unit-tested from `evals/__tests__/` so they cannot
+rot without anyone noticing. The scoring modules are pure: no I/O and no
 module-level fetch.
+
+## Shared modules
+
+Each harness keeps its own scenarios, scoring and report text. What they do the
+same way lives next to them in `evals/`:
+
+- `request-options.ts`: the model, the OpenRouter endpoint and headers, the
+  response shape, and the request options every runner sends.
+- `daemon-model-call.ts`: one Daemon turn, over the proxy or direct. The drift,
+  directions and action-variation runners use it. `content-pack-flakiness` does
+  not: it sends a JSON-mode request without tools, always goes direct, and
+  reports errors in its own words. The two also order their body fields
+  differently.
+- `tool-call-detail.ts`: reads the arguments of a tool call the model emitted.
+- `report.ts` and `counts.ts`: writing report files, percentages and tallies.
+- `subway-station.ts`: the room, its items and the cast ids that the drift and
+  action-variation harnesses share. The personas are not shared, because each
+  harness tunes temperaments to what it measures.
 
 ## Shared conventions
 
@@ -69,9 +88,6 @@ module-level fetch.
   had stopped talking: the error text went through the leak regexes, the turn
   counted as silent, and the run exited 0. The action-variation runner also
   logs each failure as it happens.
-- **Counts sorted by hand.** `byDescendingCount` walks the keys instead of
-  sorting `Object.entries` tuples, because under `noUncheckedIndexedAccess` the
-  tuple elements are `number | undefined` and cannot be subtracted.
 
 ## free-text-drift (`pnpm eval:drift`)
 
@@ -103,7 +119,7 @@ intentional, or (b) action versus silence under *coherent* stimulus, in which
 case the fixtures stay cardinal and should say so. The owner has to decide; the
 fixtures are left as #541 left them until then.
 
-**Pack layout** (`makeSubwayStationPack`, 5×5, row 0 at the top, red at row 2,
+**Pack layout** (`subwayStationPack`, 5×5, row 0 at the top, red at row 2,
 col 2): flashlight (1,2), wall_mount (0,2), pillar (3,3), clipboard (0,1),
 panel (0,3), sim1 (4,0), sim2 (4,4). Flashlight, wall_mount and pillar sit
 inside red's 13-cell Vista, so there is something to look at from round 1 and
@@ -118,7 +134,7 @@ resolves targets by type-first convention ids (`carry-0-obj`, …) that only
 
 - `TurnRecord.assistantText` is the raw content from *before* any tool-call
   extraction or retry, because that is where the drift signal is.
-- `parseToolCallDetail` strips a leading `*` from handles, matching the
+- `parseToolCallDetail` (`evals/tool-call-detail.ts`) strips a leading `*` from handles, matching the
   dispatcher's tolerance of parroted handles in `parseToolCallArguments`.
 - `direction` is read from the arguments whatever the tool is called. Only `go`
   carries one today, but tying the direction series to the argument rather than
@@ -154,7 +170,7 @@ movement and positions, and the cardinal it *states* matches the cardinal its
 only. The relative vocabulary (forward/back/left/right), facing, and any
 cardinal↔relative conversion are retired and must not come back here.
 
-**Shape.** Three scenarios in an empty 5×5 vault (`makeEmptyVaultPack` has no
+**Shape.** Three scenarios in an empty 5×5 vault (`EMPTY_VAULT_PACK` has no
 entities, so the daemon has open space to move through rather than scenery to
 name): `look-and-navigate` (6 free turns); `navigate-then-describe` (3
 navigation turns, then 2 turns where the user asks for a cardinal description);
@@ -274,14 +290,10 @@ clause and are left alone. Personas with a preferred tool are the same in both
 arms, so any difference comes from the pure-avoidance handling alone. The
 `omit` arm writes files with a `-noavoid` suffix.
 
-*Coupling:* `rendersPureAvoidanceClause` imports `PREFERRED_BIAS_THRESHOLD` (2)
-and `AVOIDED_BIAS_THRESHOLD` (-1) from `src/content/action-preference-bias.ts`,
-so the thresholds cannot drift from production. The predicate's shape (a tool
-is preferred at or above the first, avoided at or below the second, and
-critical-path tools are never counted as avoided) must still match the branches
-of `actionProfileFor` exactly. Testing `bias >= 2` alone would also catch the
-balanced group. If `actionProfileFor` changes its branches, update the
-predicate.
+`rendersPureAvoidanceClause` asks `toolLeanings` in
+`src/content/action-preference-bias.ts`, which `actionProfileFor` also uses to
+choose its clauses, so the thresholds cannot drift from production. Testing for
+"no preferred tool" alone would also catch the balanced group.
 
 **Scoring** (`scoring.ts`). The tool buckets come from `ACTION_TOOLS` in
 `src/content/action-preference-bias.ts`, and the bucket records list their keys
@@ -300,7 +312,10 @@ where `<mode>` is `baseline` or `with-profiles`.
 (`BrowserContentPackProvider.generateDualContentPacks`, ADR 0010) against
 OpenRouter to show which validation rules fail in practice. The model call
 mirrors `chatCompletionJson` (JSON response format, thinking on, usage
-included, provider pinned) but goes straight to OpenRouter.
+included, provider pinned) but goes straight to OpenRouter. The prompt and the
+repair messages after a validation failure come from production
+(`buildDualBindingPrompt`, `repairTurns`), so the eval cannot replay outdated
+wording.
 
 **Shape.** Each iteration draws a fresh pair of settings, a theme, weather and
 time of day for each side, 1–3 obstacles and `OBJECTIVE_TYPES_PER_PACK` (3)

@@ -20,7 +20,7 @@ cutover: `go`, `pick_up`, `put_down`, `use` (+ `message`). Earlier #466–#472
 removed `examine` and `give`; ADR 0015 retired `face`, since a Daemon has a
 position but no orientation.
 
-Three scenarios target different parts of the action surface:
+Five scenarios target different parts of the action surface:
 
 1. **exploration** — empty-handed in a room of unknown items. Tests pick_up
    vs go balance and the temperament-driven shape.
@@ -37,7 +37,7 @@ Three scenarios target different parts of the action surface:
 An earlier `examination` scenario was dropped after the tool-surface
 change made it redundant — with `examine` removed and descriptions
 auto-shown, "daemon next to interesting item" stopped exercising any
-behaviour the other three didn't already cover.
+behaviour the others didn't already cover.
 
 Each scenario is repeated against the *same* frozen initial state per
 variant, so the per-cell distribution reflects model choice probability,
@@ -45,11 +45,15 @@ not drift across rounds.
 
 ## Running it
 
-```bash
-# Baseline (actionProfiles OFF — measures current behaviour)
-pnpm eval:action-variation
+The baseline has `actionProfiles` off and measures current behaviour:
 
-# Treatment (actionProfiles ON — measures with the new clauses)
+```bash
+pnpm eval:action-variation
+```
+
+The treatment has `actionProfiles` on and measures with the new clauses:
+
+```bash
 EVAL_ACTION_PROFILES=1 pnpm eval:action-variation
 ```
 

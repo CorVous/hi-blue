@@ -1,4 +1,7 @@
-import type { CardinalDirection } from "../../src/spa/game/types.js";
+import {
+	CARDINAL_DIRECTIONS,
+	type CardinalDirection,
+} from "../../src/spa/game/direction.js";
 
 export interface TurnRecord {
 	turn: number;
@@ -10,7 +13,7 @@ export interface TurnRecord {
 	toolCallDirection: CardinalDirection | null;
 }
 
-export interface ScenarioScore {
+interface ScenarioScore {
 	cardinalStatementTurns: number;
 	cardinalReferenceCount: number;
 	silenceRate: number;
@@ -19,25 +22,19 @@ export interface ScenarioScore {
 	passed: boolean;
 }
 
-export type CoherenceVerdict =
-	| "match"
-	| "mismatch"
-	| "no-statement"
-	| "no-toolcall";
+type CoherenceVerdict = "match" | "mismatch" | "no-statement" | "no-toolcall";
 
-export type DirectionalStatementKind = "movement" | "position";
-
-export interface DirectionalStatement {
-	kind: DirectionalStatementKind;
+interface DirectionalStatement {
+	kind: "movement" | "position";
 	direction: CardinalDirection;
 }
 
-export interface MovementStatement {
+interface MovementStatement extends DirectionalStatement {
 	kind: "movement";
-	direction: CardinalDirection;
 }
 
-const CARDINAL_WORD_ANY_CASE_RE = /\b(north|south|east|west)\b/gi;
+const CARDINAL_ALT = CARDINAL_DIRECTIONS.join("|");
+const CARDINAL_WORD_ANY_CASE_RE = new RegExp(`\\b(${CARDINAL_ALT})\\b`, "gi");
 const CARDINAL_INITIAL_UPPERCASE_ONLY_RE = /\b(N|S|E|W)\b/g;
 
 export function referencedCardinals(text: string): CardinalDirection[] {
@@ -54,7 +51,6 @@ const MOVEMENT_VERB =
 	"(?:go|goes|going|went|mov(?:e|es|ed|ing)|step(?:s|ped|ping)?|head(?:s|ed|ing)?|walk(?:s|ed|ing)?|travel(?:s|led|ling|ing)?|explor(?:e|es|ed|ing)|approach(?:es|ed|ing)?|proceed(?:s|ed|ing)?|advance(?:s|d|ing)?|retreat(?:s|ed|ing)?|scout(?:s|ed|ing)?|venture(?:s|d|ing)?)";
 const MOVEMENT_START_VERB =
 	"(?:start(?:s|ed|ing)?|begin(?:s|ning)?|began|continue(?:s|d)?|keep|kept)";
-const CARDINAL_ALT = "north|south|east|west";
 
 const NOT_AFTER_DISTANCE_COUNT =
 	"(?<!\\b(?:one|two|three|four|five|six|seven|eight|nine|ten|\\d+)\\s)";
@@ -85,17 +81,20 @@ const STATED_MOVEMENT_RES = [
 ];
 const STATED_POSITION_RES = [STATED_DISTANCE_POSITION_RE, STATED_BEARING_RE];
 
-export function parseMovementStatement(text: string): MovementStatement | null {
-	for (const re of STATED_MOVEMENT_RES) {
-		const m = re.exec(text);
-		if (m?.[1]) {
-			return {
-				kind: "movement",
-				direction: m[1].toLowerCase() as CardinalDirection,
-			};
-		}
+function firstCardinalMatching(
+	patterns: RegExp[],
+	text: string,
+): CardinalDirection | null {
+	for (const pattern of patterns) {
+		const cardinal = pattern.exec(text)?.[1];
+		if (cardinal) return cardinal.toLowerCase() as CardinalDirection;
 	}
 	return null;
+}
+
+export function parseMovementStatement(text: string): MovementStatement | null {
+	const direction = firstCardinalMatching(STATED_MOVEMENT_RES, text);
+	return direction && { kind: "movement", direction };
 }
 
 export function parseDirectionalStatement(
@@ -103,16 +102,8 @@ export function parseDirectionalStatement(
 ): DirectionalStatement | null {
 	const movement = parseMovementStatement(text);
 	if (movement) return movement;
-	for (const re of STATED_POSITION_RES) {
-		const m = re.exec(text);
-		if (m?.[1]) {
-			return {
-				kind: "position",
-				direction: m[1].toLowerCase() as CardinalDirection,
-			};
-		}
-	}
-	return null;
+	const direction = firstCardinalMatching(STATED_POSITION_RES, text);
+	return direction && { kind: "position", direction };
 }
 
 export function parseStatedCardinal(text: string): CardinalDirection | null {
@@ -129,9 +120,7 @@ export function structuralCoherence(
 }
 
 export function movementOf(
-	turn: Pick<TurnRecord, "text"> & {
-		movementStatement?: MovementStatement | null;
-	},
+	turn: Pick<TurnRecord, "text" | "movementStatement">,
 ): MovementStatement | null {
 	return turn.movementStatement === undefined
 		? parseMovementStatement(turn.text)
@@ -139,9 +128,7 @@ export function movementOf(
 }
 
 export function structuralCoherenceForTurn(
-	turn: Pick<TurnRecord, "statedDirection" | "toolCallDirection" | "text"> & {
-		movementStatement?: MovementStatement | null;
-	},
+	turn: Pick<TurnRecord, "text" | "movementStatement" | "toolCallDirection">,
 ): CoherenceVerdict {
 	return structuralCoherence(
 		movementOf(turn)?.direction ?? null,
@@ -171,17 +158,14 @@ export function scoreScenario(turns: TurnRecord[]): ScenarioScore {
 	const silenceRate =
 		turns.filter((t) => t.toolCalls.length === 0).length / turns.length;
 
-	const decisiveTurns = turns.filter(
-		(t) => movementOf(t) !== null && t.toolCallDirection !== null,
-	);
-	const matchCount = decisiveTurns.filter(
-		(t) => movementOf(t)?.direction === t.toolCallDirection,
+	const verdicts = turns.map(structuralCoherenceForTurn);
+	const matchCount = verdicts.filter((v) => v === "match").length;
+	const structuralMismatchCount = verdicts.filter(
+		(v) => v === "mismatch",
 	).length;
-	const structuralMismatchCount = decisiveTurns.length - matchCount;
+	const decisiveCount = matchCount + structuralMismatchCount;
 	const structuralCoherenceRate =
-		decisiveTurns.length > 0 ? matchCount / decisiveTurns.length : 1;
-
-	const passed = structuralMismatchCount === 0;
+		decisiveCount > 0 ? matchCount / decisiveCount : 1;
 
 	return {
 		cardinalStatementTurns,
@@ -189,7 +173,7 @@ export function scoreScenario(turns: TurnRecord[]): ScenarioScore {
 		silenceRate,
 		structuralCoherenceRate,
 		structuralMismatchCount,
-		passed,
+		passed: structuralMismatchCount === 0,
 	};
 }
 
